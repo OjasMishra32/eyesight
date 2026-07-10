@@ -2,16 +2,26 @@
 //  EyesightApp.swift
 //  Eyesight
 //
-//  Created by Ojasva Mishra on 2/20/26.
+//  App entry point. Shows onboarding on first launch,
+//  then the main ContentView.
 //
 
 import SwiftUI
 
 @main
 struct EyesightApp: App {
+    @StateObject private var engine = EyesightEngine()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            Group {
+                if engine.hasCompletedOnboarding {
+                    ContentView()
+                } else {
+                    OnboardingView()
+                }
+            }
+            .environmentObject(engine)
         }
     }
 }
