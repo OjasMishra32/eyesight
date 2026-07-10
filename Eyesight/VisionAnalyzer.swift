@@ -2,10 +2,23 @@
 //  VisionAnalyzer.swift
 //  Eyesight
 //
-//  On-device scene understanding. Works on ALL iPhones (no LiDAR required).
-//  Estimates distance from object bounding box sizes when depth data
-//  is unavailable. 100% offline. Enhanced with object tracking,
-//  stair/curb edge detection, and on-demand OCR.
+//  Localized object detection, on-device, no external models.
+//
+//  The old pipeline ran a whole-image classifier and pretended its
+//  labels were positioned objects (every "detection" was at center with
+//  no box and no distance) — and it fed Vision landscape frames tagged
+//  as upright, so left/right was actually up/down. This pipeline:
+//
+//  1. Orients the frame correctly, once, then works in upright space.
+//  2. Proposes object regions with objectness saliency, classifies each
+//     crop individually → labeled bounding boxes for arbitrary objects.
+//  3. Detects humans, animals, hands, and text with their native
+//     detectors.
+//  4. Fuses every box with the LiDAR depth map for metric distance, and
+//     computes a true bearing through the camera intrinsics.
+//  5. Tracks objects across frames (IoU matching, EMA smoothing,
+//     confirmation gating, closing-speed estimation) so nothing is
+//     announced off a single flickery frame.
 //
 
 import Combine
@@ -13,17 +26,25 @@ import CoreImage
 import UIKit
 import Vision
 
-// MARK: - SceneObject
+// MARK: - SceneObject (published, tracked)
 
 struct SceneObject: Identifiable, Sendable {
-    let id = UUID()
+    let id: UUID                 // stable across frames while tracked
     let label: String
     let confidence: Float
     let region: Direction
-    let boundingBox: CGRect
+    let clock: ClockDirection
+    let boundingBox: CGRect      // Vision-normalized, upright space
     let category: ObjectCategory
-    let estimatedFeet: Float?
+    let distanceMeters: Float?
+    let distanceIsMeasured: Bool // true = LiDAR, false = heuristic
+    let bearingDegrees: Float
     let hazardType: HazardType?
+    let closingSpeedMps: Float   // positive = approaching
+    let firstSeen: Date
+
+    var estimatedFeet: Float? { distanceMeters.map { $0 * 3.28084 } }
+    var isApproaching: Bool { closingSpeedMps > 0.45 }
 
     enum ObjectCategory: String, Sendable {
         case person  = "Person"
@@ -54,262 +75,114 @@ struct SceneObject: Identifiable, Sendable {
     }
 }
 
+// MARK: - Raw detection (pre-tracking)
+
+private struct RawDetection {
+    let label: String
+    let confidence: Float
+    let boundingBox: CGRect          // upright Vision-normalized
+    let category: SceneObject.ObjectCategory
+    let hazardType: HazardType?
+    /// Real-world height in meters if the object class has a canonical
+    /// size (person ≈ 1.7 m), for distance fallback without LiDAR.
+    let canonicalHeightMeters: Float?
+}
+
 // MARK: - VisionAnalyzer
 
 @MainActor
 final class VisionAnalyzer: ObservableObject {
 
-    private var processInterval: TimeInterval = 0.4
+    // Cadence control (engine adjusts for thermals)
+    private var processInterval: TimeInterval = 0.3
     private var lastProcessTime: Date = .distantPast
     private var isProcessing = false
+    var thermalThrottle: Int = 1
 
-    @Published private(set) var sceneObjects: [SceneObject] = []
-    @Published private(set) var primaryCallout: String = ""
-    @Published private(set) var detectedText: String = ""
-    @Published private(set) var sceneDescription: String = ""
-    @Published private(set) var estimatedHazard: HazardLevel = .safe
-    @Published private(set) var estimatedDirection: Direction = .center
-    @Published private(set) var personCount: Int = 0
-    @Published private(set) var objectSummary: String = ""
-    @Published private(set) var liveNarration: String = ""
-    @Published private(set) var estimatedNearestFeet: Float = .infinity
-
-    // Object tracking
-    private var trackedObservations: [UUID: VNDetectedObjectObservation] = [:]
+    // Injected by the engine
+    var depthSampler: ((CGRect) -> Float?)?
+    var horizontalFOVDegrees: Float = 58
 
     // On-demand OCR
     var ocrEnabled: Bool = true
 
-    // Dynamic quality
-    var thermalThrottle: Int = 1  // multiply frame skip
+    // Published state
+    @Published private(set) var sceneObjects: [SceneObject] = []
+    @Published private(set) var detectedText: String = ""
+    @Published private(set) var personCount: Int = 0
+    @Published private(set) var objectSummary: String = ""
+    @Published private(set) var estimatedHazard: HazardLevel = .safe
+    @Published private(set) var estimatedDirection: Direction = .center
+    @Published private(set) var estimatedNearestFeet: Float = .infinity
+    /// Whole-image classification labels — context only (room inference),
+    /// never announced as positioned objects.
+    @Published private(set) var sceneContextLabels: [(label: String, confidence: Float)] = []
 
-    // Stair/rectangle detection state
-    @Published private(set) var rectanglesDetected: Int = 0
-    @Published private(set) var stairLikeEdges: Bool = false
+    private let tracker = ObjectTracker()
 
-    // Label map — 120+ everyday objects for comprehensive detection
+    // MARK: - Label dictionary
+
     nonisolated private static let labelMap: [String: String] = [
-        // 🚗 Vehicles & Traffic
-        "car": "car", "sports_car": "sports car", "truck": "truck",
-        "bus": "bus", "school_bus": "school bus", "taxi": "taxi",
-        "ambulance": "ambulance", "motorcycle": "motorcycle", "bicycle": "bicycle",
-        "scooter": "scooter", "skateboard": "skateboard", "train": "train",
-        "boat": "boat", "airplane": "airplane", "helicopter": "helicopter",
+        "sports_car": "car", "truck": "truck", "bus": "bus", "school_bus": "bus",
+        "taxi": "taxi", "ambulance": "ambulance", "motorcycle": "motorcycle",
+        "bicycle": "bicycle", "scooter": "scooter", "skateboard": "skateboard",
+        "train": "train", "van": "van", "pickup": "truck", "suv": "SUV",
         "traffic_light": "traffic light", "stop_sign": "stop sign",
-        "street_sign": "street sign", "parking_meter": "parking meter",
+        "street_sign": "sign", "parking_meter": "parking meter",
         "fire_hydrant": "fire hydrant", "crosswalk": "crosswalk",
-        "sidewalk": "sidewalk", "road": "road", "vehicle": "vehicle",
-        "van": "van", "pickup": "pickup truck", "suv": "SUV",
-        "tractor": "tractor", "forklift": "forklift",
-
-        // 🏢 Buildings & Infrastructure
-        "building": "building", "house": "house", "skyscraper": "tall building",
-        "door": "door", "window": "window", "wall": "wall",
         "staircase": "stairs", "escalator": "escalator", "elevator": "elevator",
-        "fence": "fence", "gate": "gate", "bridge": "bridge",
-        "tunnel": "tunnel", "handrail": "handrail", "ceiling": "ceiling",
-        "floor": "floor", "roof": "roof", "pillar": "pillar",
-        "column": "column", "arch": "arch", "balcony": "balcony",
-
-        // 🌳 Outdoor & Nature
-        "tree": "tree", "bench": "bench", "lamp_post": "lamp post",
-        "sign": "sign", "mailbox": "mailbox", "trash_can": "trash can",
-        "park": "park", "garden": "garden", "fountain": "fountain",
-        "statue": "statue", "playground": "playground", "rock": "rock",
-        "stone": "stone", "plant": "plant", "bush": "bush",
-        "hedge": "hedge", "lawn": "lawn", "path": "path",
-        "driveway": "driveway", "garage": "garage", "porch": "porch",
-        "deck": "deck", "patio": "patio", "pool": "pool",
-        "swing": "swing", "slide": "slide", "tent": "tent",
-        "fire_pit": "fire pit", "grill": "grill", "bbq": "barbecue",
-        "mountain": "mountain", "beach": "beach", "sand": "sand",
-        "water": "water", "river": "river", "lake": "lake",
-
-        // 🛋️ Furniture & Home
-        "chair": "chair",
-        "table": "table", "dining_table": "table", "coffee_table": "coffee table",
-        "desk": "desk", "shelf": "shelf", "bookshelf": "bookshelf",
-        "cabinet": "cabinet", "dresser": "dresser", "nightstand": "nightstand",
-        "wardrobe": "wardrobe", "closet": "closet", "stool": "stool",
-        "carpet": "carpet", "rug": "rug", "curtain": "curtain", "blind": "blinds",
-        "mirror": "mirror", "lamp": "lamp", "clock": "clock",
-        "chandelier": "light fixture", "fan": "ceiling fan",
-        "vase": "vase", "picture_frame": "picture frame",
-        "painting": "painting", "poster": "poster", "art": "art",
-        "cushion": "cushion", "pillow": "pillow", "blanket": "blanket",
-        "sheet": "sheet", "comforter": "comforter", "mattress": "mattress",
-        "piano": "piano", "guitar": "guitar", "drum": "drum",
-
-        // 💻 Electronics & Devices
-        "laptop_computer": "laptop",
-        "computer_monitor": "monitor", "keyboard": "keyboard",
-        "phone": "phone", "cell_phone": "phone", "smartphone": "phone",
-        "cellular_telephone": "phone", "tablet": "tablet",
-        "television": "TV", "tv_monitor": "TV", "screen": "screen",
-        "speaker": "speaker", "camera": "camera",
-        "remote_control": "remote", "printer": "printer",
-        "headphones": "headphones", "earphones": "earphones",
-        "mouse": "mouse", "charger": "charger", "cable": "cable",
-        "cord": "cord", "adapter": "adapter", "power_strip": "power strip",
-        "router": "router", "modem": "modem", "game_controller": "game controller",
-        "joystick": "joystick", "usb": "USB drive", "hard_drive": "hard drive",
-        "webcam": "webcam", "microphone": "microphone", "projector": "projector",
-        "calculator": "calculator", "smartwatch": "smartwatch",
-        "laptop": "laptop", "computer": "computer", "desktop": "desktop computer", "monitor": "monitor",
-
-        // 🛋️ Significant Furniture & Recreation
-        "sofa": "sofa", "couch": "couch", "armchair": "armchair",
-        "bed": "bed", "massage_chair": "massage chair",
-        "pool_table": "pool table", "billiards": "pool table", "ping_pong_table": "ping pong table",
-
-        // 🍳 Kitchen & Appliances
-        "refrigerator": "fridge", "fridge": "fridge", "oven": "oven",
-        "stove": "stove", "microwave": "microwave", "microwave_oven": "microwave",
-        "sink": "sink", "dishwasher": "dishwasher", "toaster": "toaster",
-        "blender": "blender", "coffee_maker": "coffee maker",
-        "kettle": "kettle", "mixer": "mixer", "food_processor": "food processor",
-        "pot": "pot", "pan": "pan", "skillet": "skillet",
-        "cutting_board": "cutting board", "whisk": "whisk",
-        "spatula": "spatula", "ladle": "ladle", "grater": "grater",
-        "peeler": "peeler", "colander": "colander", "tongs": "tongs",
-
-        // 🍔 Food & Drink
-        "bottle": "bottle", "water_bottle": "water bottle", "cup": "cup",
-        "plate": "plate", "bowl": "bowl", "glass": "glass",
-        "mug": "mug", "can": "can", "jar": "jar",
-        "wine_glass": "wine glass", "fork": "fork", "knife": "knife",
-        "spoon": "spoon", "chopsticks": "chopsticks", "straw": "straw",
-        "pizza": "pizza", "sandwich": "sandwich", "cake": "cake",
-        "burger": "burger", "hamburger": "hamburger", "hot_dog": "hot dog",
-        "fries": "fries", "salad": "salad", "soup": "soup",
-        "bread": "bread", "fruit": "fruit", "vegetable": "vegetable",
-        "meat": "meat", "cheese": "cheese", "egg": "egg",
-        "cereal": "cereal", "snack": "snack", "candy": "candy",
-        "chocolate": "chocolate", "ice_cream": "ice cream",
-        "cookie": "cookie", "chips": "chips", "apple": "apple",
-        "banana": "banana", "orange": "orange", "donut": "donut",
-
-        // 🎒 Personal Items & Clothing
-        "book": "book", "magazine": "magazine", "newspaper": "newspaper",
-        "backpack": "backpack", "handbag": "bag", "purse": "purse",
-        "suitcase": "suitcase", "luggage": "luggage", "briefcase": "briefcase",
-        "umbrella": "umbrella", "sunglasses": "sunglasses", "glasses": "glasses",
-        "hat": "hat", "cap": "cap", "helmet": "helmet",
-        "shoe": "shoe", "boot": "boot", "sneaker": "sneaker",
-        "watch": "watch", "cane": "cane", "keys": "keys",
-        "wallet": "wallet", "ring": "ring", "necklace": "necklace",
-        "shirt": "shirt", "t_shirt": "t-shirt", "pants": "pants",
-        "jeans": "jeans", "shorts": "shorts", "dress": "dress",
-        "skirt": "skirt", "jacket": "jacket", "coat": "coat",
-        "sweater": "sweater", "sock": "sock", "glove": "glove",
-
-        // 🛁 Bathroom & Cleaning
-        "toilet": "toilet", "bathtub": "bathtub", "shower": "shower",
-        "towel": "towel", "soap": "soap", "toothbrush": "toothbrush",
-        "toothpaste": "toothpaste", "shampoo": "shampoo", "lotion": "lotion",
-        "toilet_paper": "toilet paper", "tissue": "tissue", "napkin": "napkin",
-        "sponge": "sponge", "detergent": "detergent", "spray_bottle": "spray bottle",
-        "trash_bag": "trash bag", "recycling_bin": "recycling bin",
-        "laundry_basket": "laundry basket", "iron": "iron", "hanger": "hanger",
-        "vacuum": "vacuum cleaner", "mop": "mop", "broom": "broom",
-        "dustpan": "dustpan", "bucket": "bucket",
-
-        // 🩺 Medical & Safety
-        "wheelchair": "wheelchair", "walker": "walker", "crutch": "crutch",
-        "cane_stick": "white cane", "hearing_aid": "hearing aid",
-        "pills": "pills", "medicine": "medicine", "syringe": "syringe",
-        "bandage": "bandage", "first_aid_kit": "first aid kit",
+        "handrail": "handrail", "lamp_post": "pole", "trash_can": "trash can",
+        "dining_table": "table", "coffee_table": "table", "bookshelf": "shelf",
+        "nightstand": "nightstand", "wardrobe": "wardrobe",
+        "laptop_computer": "laptop", "computer_monitor": "monitor",
+        "cell_phone": "phone", "smartphone": "phone", "cellular_telephone": "phone",
+        "television": "TV", "tv_monitor": "TV", "remote_control": "remote",
+        "game_controller": "controller",
+        "refrigerator": "fridge", "microwave_oven": "microwave",
+        "coffee_maker": "coffee maker", "cutting_board": "cutting board",
+        "water_bottle": "bottle", "wine_glass": "glass",
+        "hot_dog": "hot dog", "ice_cream": "ice cream",
+        "handbag": "bag", "suitcase": "suitcase", "backpack": "backpack",
+        "wheelchair": "wheelchair", "walker": "walker",
         "fire_extinguisher": "fire extinguisher",
-
-        // 🐶 Animals
-        "dog": "dog", "cat": "cat", "bird": "bird",
-        "horse": "horse", "cow": "cow", "sheep": "sheep",
-        "pig": "pig", "chicken": "chicken", "duck": "duck",
-        "bear": "bear", "deer": "deer", "elephant": "elephant",
-        "giraffe": "giraffe", "zebra": "zebra", "lion": "lion",
-
-        // ⚽ Sports & Hobby
-        "ball": "ball", "tennis_racket": "tennis racket",
-        "baseball_bat": "baseball bat", "frisbee": "frisbee",
-        "surfboard": "surfboard",
-        "snowboard": "snowboard", "skis": "skis",
-        "kites": "kite", "dumbbell": "dumbbell",
-        "weights": "weights", "treadmill": "treadmill",
-
-        // 🛠️ Tools & Hardware
-        "hammer": "hammer", "screwdriver": "screwdriver", "wrench": "wrench",
-        "pliers": "pliers", "drill": "drill", "saw": "saw",
-        "nails": "nails", "screws": "screws", "nut": "nut",
-        "bolt": "bolt", "tape_measure": "tape measure", "level": "level",
-        "ladder": "ladder", "flashlight": "flashlight", "battery": "battery",
-        "rope": "rope", "chain": "chain", "wire": "wire",
-
-        // ⚠️ Hazard-related
-        "pole": "pole", "bollard": "bollard",
-        "cone": "traffic cone", "barricade": "barricade",
-        "manhole": "manhole cover", "grate": "grate",
-        "puddle": "puddle", "curb": "curb",
-        "ramp": "ramp", "wet_floor": "wet floor sign",
-
-        // 🧑 Body parts & Actions
-        "hand": "hand", "arm": "arm", "finger": "finger",
-        "face": "face", "leg": "leg", "foot": "foot",
-
-        // 🚪 Handles & Controls
+        "tennis_racket": "tennis racket", "baseball_bat": "bat",
         "door_handle": "door handle", "doorknob": "door handle",
-        "handle": "handle", "knob": "knob",
         "light_switch": "light switch", "power_switch": "switch",
-        "faucet": "faucet", "tap": "tap",
-        "drawer": "drawer", "lever": "lever"
+        "picture_frame": "picture", "pool_table": "pool table",
+        "washing_machine": "washing machine", "vacuum": "vacuum",
+        "massage_chair": "chair", "armchair": "chair", "couch": "sofa"
     ]
 
-    // Labels to IGNORE — these are abstract concepts, not physical objects
-    // Everything NOT in this list gets detected and announced
+    /// Abstract concepts, image-quality descriptors, and broad hypernyms
+    /// that must never be spoken as physical objects.
     nonisolated private static let ignoredLabels: Set<String> = [
-        // Meta / abstract
-        "no_person", "abstract", "texture", "pattern", "material",
-        "color", "light", "shadow", "blurry", "dark", "bright",
-        "close_up", "screenshot", "selfie", "photo", "indoor",
-        "outdoor", "sky", "nature", "background", "foreground",
-        // Scene-level (not individual objects)
-        "room", "space", "area", "place", "scene", "view",
-        "landscape", "cityscape", "panorama",
-        // Quality descriptors
+        "no_person", "abstract", "texture", "pattern", "material", "color",
+        "light", "shadow", "blurry", "dark", "bright", "close_up",
+        "screenshot", "selfie", "photo", "indoor", "outdoor", "sky",
+        "nature", "background", "foreground", "room", "space", "area",
+        "place", "scene", "view", "landscape", "cityscape", "panorama",
         "vintage", "retro", "modern", "minimalist", "professional",
-        "artistic", "elegant", "rustic", "industrial",
-        // Visual properties (not useful for blind users)
-        "symmetry", "reflection", "silhouette", "contrast",
-        "gradient", "monochrome", "black_and_white", "colorful",
-        "horizontal", "vertical", "diagonal", "geometric",
-        // Broad Taxonomy / Hypernyms
-        "structure", "conveyance", "wood_processed", "portal",
-        "building", "vehicle", "furniture", "appliance", "container",
-        "electronic_device", "instrument", "tool", "vessel", "food",
-        // Too generic
-        "object", "thing", "item", "stuff", "misc",
-        "decoration", "ornament", "display", "text",
-        // Architectural/Surface (handled by Mesh, don't need boxes)
-        "floor", "wall", "ceiling", "carpet", "window", "doorway",
-        "pavement", "sidewalk", "ground", "road", "street", "grass", "dirt",
-        // Small clutter and office items (insignificant)
-        "pencil", "pen", "marker", "crayon", "eraser", "ruler", "paper", "envelope", "folder",
-        "notebook", "binder", "stapler", "tape", "clip", "post_it", "scissors", "wrapper",
-        "candle", "money", "coin", "card", "tag", "sticker", "piece_of_paper", "tissue", "napkin",
-        "bag", "box", "container", "basket", "crate", "carton"
+        "artistic", "elegant", "rustic", "industrial", "symmetry",
+        "reflection", "silhouette", "contrast", "gradient", "monochrome",
+        "black_and_white", "colorful", "horizontal", "vertical", "diagonal",
+        "geometric", "structure", "conveyance", "wood_processed", "portal",
+        "furniture", "appliance", "container", "electronic_device",
+        "instrument", "tool", "vessel", "food", "object", "thing", "item",
+        "stuff", "misc", "decoration", "ornament", "display", "text",
+        "floor", "wall", "ceiling", "carpet", "pavement", "ground",
+        "grass", "dirt", "people", "person", "human", "face", "clothing",
+        "document", "paper", "art", "design", "still_life", "macro",
+        "detail", "surface", "interior", "exterior"
     ]
 
-    // Hazard keywords for scene classification
-    nonisolated private static let hazardKeywords: Set<String> = [
-        "staircase", "stairs", "curb", "ledge", "cliff", "hole",
-        "construction", "barrier", "puddle", "wet_floor",
-        "manhole", "grate", "bollard", "barricade", "cone",
-        "fire_hydrant", "pole", "ramp", "slope",
-        "caution", "warning", "danger", "wet", "slippery",
+    nonisolated private static let vehicleKeywords = [
+        "car", "truck", "bus", "taxi", "ambulance", "van", "motorcycle",
+        "vehicle", "suv"
     ]
 
     // MARK: - Process
 
-    func processFrame(_ pixelBuffer: CVPixelBuffer) {
+    func processFrame(_ pixelBuffer: CVPixelBuffer, orientation: CGImagePropertyOrientation = .right) {
         let now = Date()
         let effectiveInterval = processInterval * Double(thermalThrottle)
         guard now.timeIntervalSince(lastProcessTime) >= effectiveInterval,
@@ -318,59 +191,61 @@ final class VisionAnalyzer: ObservableObject {
         isProcessing = true
         lastProcessTime = now
 
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        // Orient once; every request and every box lives in upright space.
+        let upright = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
         let doOCR = ocrEnabled
-        Task.detached { [weak self] in
-            guard let self = self else { return }
-            let results = await self.analyze(ciImage, includeOCR: doOCR)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            let (raw, context) = await Self.analyze(upright, includeOCR: doOCR)
             await MainActor.run {
-                self.handleResults(results)
+                self.handleResults(raw, contextLabels: context)
                 self.isProcessing = false
             }
         }
     }
 
     func reset() {
-        sceneObjects = []; primaryCallout = ""; detectedText = ""
-        sceneDescription = ""; estimatedHazard = .safe
-        estimatedDirection = .center; personCount = 0
-        objectSummary = ""; liveNarration = ""; isProcessing = false
+        sceneObjects = []
+        detectedText = ""
+        personCount = 0
+        objectSummary = ""
+        estimatedHazard = .safe
+        estimatedDirection = .center
         estimatedNearestFeet = .infinity
-        trackedObservations.removeAll()
-        rectanglesDetected = 0; stairLikeEdges = false
+        sceneContextLabels = []
+        isProcessing = false
+        tracker.reset()
     }
 
-    // MARK: - Analysis
+    // MARK: - Detection (off-main)
 
-    nonisolated private func analyze(_ image: CIImage, includeOCR: Bool) async -> [SceneObject] {
-        var objects: [SceneObject] = []
+    nonisolated private static func analyze(
+        _ image: CIImage,
+        includeOCR: Bool
+    ) async -> ([RawDetection], [(String, Float)]) {
+
+        var detections: [RawDetection] = []
+        var contextLabels: [(String, Float)] = []
 
         let handler = VNImageRequestHandler(ciImage: image, orientation: .up, options: [:])
 
-        // Requests
         let personReq = VNDetectHumanRectanglesRequest()
-        personReq.upperBodyOnly = false
+        personReq.upperBodyOnly = true   // catch partially visible people too
 
-        let faceReq = VNDetectFaceRectanglesRequest()
+        let animalReq = VNRecognizeAnimalsRequest()
+
+        let saliencyReq = VNGenerateObjectnessBasedSaliencyImageRequest()
 
         let classifyReq = VNClassifyImageRequest()
 
-        // Hand tracking for interactions
         let handReq = VNDetectHumanHandPoseRequest()
         handReq.maximumHandCount = 1
 
-        // Rectangle detection for stair edges
-        let rectReq = VNDetectRectanglesRequest()
-        rectReq.minimumAspectRatio = 0.3
-        rectReq.maximumAspectRatio = 1.0
-        rectReq.minimumSize = 0.1
-        rectReq.maximumObservations = 10
+        var requests: [VNRequest] = [personReq, animalReq, saliencyReq, classifyReq, handReq]
 
-        var requests: [VNRequest] = [personReq, faceReq, classifyReq, handReq, rectReq]
-
-        // OCR only if enabled
+        let textReq = VNRecognizeTextRequest()
         if includeOCR {
-            let textReq = VNRecognizeTextRequest()
             textReq.recognitionLevel = .fast
             textReq.usesLanguageCorrection = true
             requests.append(textReq)
@@ -378,271 +253,236 @@ final class VisionAnalyzer: ObservableObject {
 
         do {
             try handler.perform(requests)
+        } catch {
+            return ([], [])
+        }
 
-            // People — estimate distance from bounding box height
-            if let results = personReq.results {
-                for obs in results where obs.confidence > 0.55 {
-                    let dir = Direction.from(boxCenterX: obs.boundingBox.midX)
-                    let height = obs.boundingBox.height
-                    let estimatedFt = Self.estimatePersonDistance(boxHeight: height)
-
-                    let prox: String
-                    if estimatedFt < 3 { prox = "very close" }
-                    else if estimatedFt < 6 { prox = "nearby" }
-                    else if estimatedFt < 12 { prox = "" }
-                    else { prox = "far" }
-
-                    let hazard: HazardType? = estimatedFt < 4 ? .movingHazard : nil
-
-                    objects.append(SceneObject(
-                        label: prox.isEmpty ? "person" : "person \(prox)",
-                        confidence: obs.confidence, region: dir,
-                        boundingBox: obs.boundingBox, category: .person,
-                        estimatedFeet: estimatedFt,
-                        hazardType: hazard
-                    ))
-                }
+        // People
+        if let people = personReq.results {
+            for obs in people where obs.confidence > 0.5 {
+                detections.append(RawDetection(
+                    label: "person",
+                    confidence: obs.confidence,
+                    boundingBox: obs.boundingBox,
+                    category: .person,
+                    hazardType: nil,
+                    canonicalHeightMeters: 1.5   // upper-body boxes run short
+                ))
             }
+        }
 
-            // Faces
-            if let results = faceReq.results {
-                for obs in results {
-                    objects.append(SceneObject(
-                        label: "face",
+        // Animals
+        if let animals = animalReq.results {
+            for obs in animals where obs.confidence > 0.5 {
+                let label = obs.labels.first?.identifier.lowercased() ?? "animal"
+                detections.append(RawDetection(
+                    label: label,
+                    confidence: obs.confidence,
+                    boundingBox: obs.boundingBox,
+                    category: .scene,
+                    hazardType: nil,
+                    canonicalHeightMeters: 0.5
+                ))
+            }
+        }
+
+        // Hand (used for reach confirmation in find mode)
+        if let hands = handReq.results, let obs = hands.first, obs.confidence > 0.4 {
+            if let joints = try? obs.recognizedPoints(.all), !joints.isEmpty {
+                let xs = joints.values.map { $0.location.x }
+                let ys = joints.values.map { $0.location.y }
+                if let minX = xs.min(), let maxX = xs.max(),
+                   let minY = ys.min(), let maxY = ys.max(),
+                   maxX > minX, maxY > minY {
+                    detections.append(RawDetection(
+                        label: "hand",
                         confidence: obs.confidence,
-                        region: Direction.from(boxCenterX: obs.boundingBox.midX),
-                        boundingBox: obs.boundingBox, category: .person,
-                        estimatedFeet: nil,
-                        hazardType: nil
+                        boundingBox: CGRect(x: minX, y: minY,
+                                            width: maxX - minX, height: maxY - minY),
+                        category: .person,
+                        hazardType: nil,
+                        canonicalHeightMeters: nil
                     ))
                 }
             }
+        }
 
-            // Text (OCR)
-            if includeOCR {
-                let textResults = requests.compactMap { $0 as? VNRecognizeTextRequest }.first?.results
-                if let results = textResults {
-                    for obs in results {
-                        guard let c = obs.topCandidates(1).first,
-                              c.confidence > 0.65 else { continue }
-                        let text = c.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard text.count >= 3, text.count <= 40,
-                              !text.contains("<"), !text.contains("{"),
-                              !text.contains("//"), !text.contains("http"),
-                              isReadable(text) else { continue }
+        // Objectness saliency → per-crop classification.
+        // This is what turns "the image contains a chair somewhere" into
+        // "chair, THERE" — real localized detection without shipping a model.
+        if let salient = saliencyReq.results?.first?.salientObjects {
+            let extent = image.extent
+            for region in salient.prefix(4) where region.confidence > 0.5 {
+                let box = region.boundingBox
+                // Skip near-full-frame regions; those are scenes, not objects.
+                guard box.width * box.height < 0.75 else { continue }
 
-                        objects.append(SceneObject(
-                            label: text, confidence: c.confidence,
-                            region: Direction.from(boxCenterX: obs.boundingBox.midX),
-                            boundingBox: obs.boundingBox, category: .text,
-                            estimatedFeet: nil,
-                            hazardType: nil
-                        ))
-                    }
-                }
-            }
+                let pad: CGFloat = 0.04
+                let padded = box.insetBy(dx: -pad, dy: -pad)
+                    .intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+                let cropRect = CGRect(
+                    x: padded.minX * extent.width + extent.minX,
+                    y: padded.minY * extent.height + extent.minY,
+                    width: padded.width * extent.width,
+                    height: padded.height * extent.height
+                )
+                guard cropRect.width > 32, cropRect.height > 32 else { continue }
 
-            // Scene classification — DETECT EVERYTHING
-            // Apple's Vision classifier has 1000+ labels. We accept ALL of them.
-            // Known objects get friendly names from labelMap, unknown ones get
-            // auto-cleaned names (underscores → spaces). This means literally
-            // anything Vision can see gets detected and announced.
-            if let results = classifyReq.results {
-                let detectable = results.filter { obs in
-                    obs.confidence >= 0.15 && !Self.isIgnored(obs.identifier)
-                }
-                .prefix(25)  // Up to 25 objects per frame
+                let crop = image.cropped(to: cropRect)
+                let cropHandler = VNImageRequestHandler(ciImage: crop, orientation: .up, options: [:])
+                let cropClassify = VNClassifyImageRequest()
+                try? cropHandler.perform([cropClassify])
 
-                for obs in detectable {
-                    let cleanLabel = Self.clean(obs.identifier)
-                    let isHazard = Self.hazardKeywords.contains(obs.identifier.lowercased())
-                    let hazardType = Self.classifySceneHazard(obs.identifier)
+                guard let results = cropClassify.results else { continue }
+                let best = results
+                    .filter { !isIgnored($0.identifier) && $0.confidence >= 0.3 }
+                    .max(by: { $0.confidence < $1.confidence })
 
-                    objects.append(SceneObject(
-                        label: cleanLabel,
-                        confidence: obs.confidence, region: .center,
-                        boundingBox: .zero,
-                        category: isHazard ? .hazard : .scene,
-                        estimatedFeet: nil,
-                        hazardType: hazardType
-                    ))
-                }
-            }
-
-            // Animal detection with bounding boxes (dogs, cats on sidewalks)
-            let animalReq = VNRecognizeAnimalsRequest()
-            try? handler.perform([animalReq])
-            if let animals = animalReq.results {
-                for obs in animals where obs.confidence > 0.4 {
-                    let label = obs.labels.first?.identifier ?? "animal"
-                    let estimatedFt = Self.estimateDistanceFromRectSize(obs.boundingBox)
-
-                    objects.append(SceneObject(
-                        label: label.lowercased(),
-                        confidence: obs.confidence,
-                        region: Direction.from(boxCenterX: obs.boundingBox.midX),
-                        boundingBox: obs.boundingBox,
+                if let best {
+                    let label = clean(best.identifier)
+                    detections.append(RawDetection(
+                        label: label,
+                        confidence: best.confidence,
+                        boundingBox: box,
                         category: .scene,
-                        estimatedFeet: estimatedFt,
-                        hazardType: nil
+                        hazardType: classifyHazard(best.identifier),
+                        canonicalHeightMeters: nil
                     ))
                 }
             }
+        }
 
-            // Hand detection
-            if let results = handReq.results {
-                for obs in results {
-                    // Extract hand bounding box from joints
-                    if let joints = try? obs.recognizedPoints(.all) {
-                        let xs = joints.values.map { $0.location.x }
-                        let ys = joints.values.map { $0.location.y }
-                        guard let minX = xs.min(), let maxX = xs.max(),
-                              let minY = ys.min(), let maxY = ys.max() else { continue }
-                        
-                        // Convert Vision flipped Y coordinate back
-                        let handBox = CGRect(
-                            x: minX,
-                            y: 1.0 - maxY,
-                            width: maxX - minX,
-                            height: maxY - minY
-                        )
-                        
-                        // Infer distance from bounding box size (bigger = closer)
-                        let estimatedFt = Self.estimateDistanceFromRectSize(handBox)
+        // OCR
+        if includeOCR, let texts = textReq.results {
+            for obs in texts {
+                guard let candidate = obs.topCandidates(1).first,
+                      candidate.confidence > 0.6 else { continue }
+                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard text.count >= 3, text.count <= 40, isReadable(text) else { continue }
+                detections.append(RawDetection(
+                    label: text,
+                    confidence: candidate.confidence,
+                    boundingBox: obs.boundingBox,
+                    category: .text,
+                    hazardType: nil,
+                    canonicalHeightMeters: nil
+                ))
+            }
+        }
 
-                        objects.append(SceneObject(
-                            label: "hand",
-                            confidence: obs.confidence,
-                            region: Direction.from(boxCenterX: handBox.midX),
-                            boundingBox: handBox,
-                            category: .person, // Treated as person category for priority
-                            estimatedFeet: estimatedFt,
-                            hazardType: nil
-                        ))
-                    }
+        // Whole-image labels: context only.
+        if let results = classifyReq.results {
+            contextLabels = results
+                .filter { $0.confidence > 0.25 }
+                .prefix(12)
+                .map { ($0.identifier.lowercased(), $0.confidence) }
+        }
+
+        return (detections, contextLabels)
+    }
+
+    // MARK: - Results (main actor: depth fusion + tracking + publish)
+
+    private func handleResults(_ raw: [RawDetection], contextLabels: [(String, Float)]) {
+        sceneContextLabels = contextLabels
+
+        let fovRad = horizontalFOVDegrees * .pi / 180
+        let halfTan = tan(fovRad / 2)
+
+        // Fuse each detection with LiDAR distance and a true bearing.
+        let fused: [ObjectTracker.Measurement] = raw.map { det in
+            var distance = depthSampler?(det.boundingBox)
+            var measured = distance != nil
+
+            if distance == nil, let realH = det.canonicalHeightMeters {
+                let h = Float(det.boundingBox.height)
+                if h > 0.02 {
+                    distance = min(12, max(0.5, realH / (h * 2 * Float(halfTan))))
+                    measured = false
                 }
             }
 
-            // Rectangle detection — DISABLED
-            // 2D rectangle detection is fundamentally unreliable for stairs.
-            // Floor tiles, shelves, baseboards all trigger false positives.
-            // Stair detection is handled by SceneMeshAnalyzer using 3D mesh data.
-            // VisionAnalyzer only reports stairs if the AI classifier says "staircase".
+            let cx = Float(det.boundingBox.midX)
+            let bearing = atan((cx * 2 - 1) * Float(halfTan)) * 180 / .pi
 
-        } catch { /* non-fatal */ }
-
-        return objects
-    }
-
-    /// Estimate person distance from bounding box height
-    nonisolated private static func estimatePersonDistance(boxHeight: CGFloat) -> Float {
-        if boxHeight <= 0.01 { return 30 }
-        let estimated = Float(2.5 / boxHeight)
-        return max(1, min(estimated, 30))
-    }
-
-    /// Estimate distance from rectangle size in frame
-    nonisolated private static func estimateDistanceFromRectSize(_ box: CGRect) -> Float {
-        let area = Float(box.width * box.height)
-        if area <= 0.001 { return 20 }
-        return max(2, min(Float(0.5 / area), 25))
-    }
-
-    /// Classify scene label to HazardType
-    nonisolated private static func classifySceneHazard(_ identifier: String) -> HazardType? {
-        let lower = identifier.lowercased()
-        // Stairs / Escalators
-        if lower.contains("stair") || lower.contains("escalat") { return .stairs }
-        // Curbs / Ledges
-        if lower.contains("curb") || lower.contains("ledge") { return .curb }
-        // Drop-offs
-        if lower.contains("cliff") || lower.contains("hole") || lower.contains("pit") { return .dropOff }
-        // Construction / Barriers
-        if lower.contains("construction") || lower.contains("barrier") || lower.contains("barricade") { return .obstacle }
-        // VEHICLES — MOVING HAZARD (critical for outdoor)
-        if lower.contains("car") || lower.contains("truck") || lower.contains("bus") ||
-           lower.contains("taxi") || lower.contains("ambulance") || lower.contains("van") ||
-           lower.contains("vehicle") || lower.contains("motorcycle") || lower.contains("scooter") { return .movingHazard }
-        // Bicycles — moving hazard
-        if lower.contains("bicycle") || lower.contains("bike") || lower.contains("skateboard") { return .movingHazard }
-        // Street obstacles you can walk into
-        if lower.contains("pole") || lower.contains("bollard") || lower.contains("hydrant") ||
-           lower.contains("cone") || lower.contains("parking_meter") { return .obstacle }
-        // Wet/slippery surfaces
-        if lower.contains("puddle") || lower.contains("wet") || lower.contains("slippery") { return .obstacle }
-        return nil
-    }
-
-    // MARK: - Handle Results
-
-    private func handleResults(_ objects: [SceneObject]) {
-        let sorted = objects.sorted { a, b in
-            if a.category.priority != b.category.priority { return a.category.priority > b.category.priority }
-            return a.confidence > b.confidence
+            return ObjectTracker.Measurement(
+                label: det.label,
+                confidence: det.confidence,
+                boundingBox: det.boundingBox,
+                category: det.category,
+                hazardType: det.hazardType,
+                distanceMeters: distance,
+                distanceIsMeasured: measured,
+                bearingDegrees: bearing
+            )
         }
 
-        self.sceneObjects = sorted
-        // Filter out hands/body parts from person count — MY hand is not a person!
-        let bodyParts: Set<String> = ["hand", "arm", "finger"]
-        personCount = sorted.filter { $0.category == .person && !bodyParts.contains($0.label.lowercased()) }.count
-        detectedText = sorted.first(where: { $0.category == .text })?.label ?? ""
+        let tracks = tracker.update(with: fused)
 
-        // Stair edge info — only from AI classifier, not rectangles
-        rectanglesDetected = sorted.filter { $0.hazardType == .stairs }.count
-        stairLikeEdges = false  // Disabled rectangle-based detection
-
-        // Estimated nearest distance
-        let personDistances = sorted.compactMap { $0.estimatedFeet }
-        estimatedNearestFeet = personDistances.min() ?? .infinity
-
-        // Narration
-        var parts: [String] = []
-
-        // Hazards first
-        for h in sorted.filter({ $0.category == .hazard }).prefix(2) {
-            let dist = h.estimatedFeet.map { "~\(Int($0))ft" } ?? ""
-            parts.append("⚠ \(h.label) \(dist)".trimmingCharacters(in: .whitespaces))
-        }
-
-        for p in sorted.filter({ $0.category == .person }).prefix(2) {
-            if let ft = p.estimatedFeet {
-                parts.append("\(p.label), ~\(Int(ft))ft")
-            } else {
-                parts.append(p.label)
+        var objects: [SceneObject] = tracks.map { track in
+            var hazard = track.hazardType
+            // A person or vehicle on a closing course inside 4 m is a moving hazard.
+            if hazard == nil, track.category == .person, track.label != "hand",
+               let d = track.distanceMeters, d < 4.0, track.closingSpeed > 0.4 {
+                hazard = .movingHazard
             }
-        }
-        for s in sorted.filter({ $0.category == .scene }).prefix(3) {
-            parts.append(s.label)
-        }
-        if let t = sorted.first(where: { $0.category == .text }) {
-            parts.append("\"\(t.label)\"")
+            return SceneObject(
+                id: track.id,
+                label: track.label,
+                confidence: track.confidence,
+                region: Direction.from(bearingDegrees: track.bearingDegrees),
+                clock: ClockDirection(bearingDegrees: track.bearingDegrees),
+                boundingBox: track.boundingBox,
+                category: track.category,
+                distanceMeters: track.distanceMeters,
+                distanceIsMeasured: track.distanceIsMeasured,
+                bearingDegrees: track.bearingDegrees,
+                hazardType: hazard,
+                closingSpeedMps: track.closingSpeed,
+                firstSeen: track.firstSeen
+            )
         }
 
-        let narration = parts.isEmpty ? "" : parts.joined(separator: " · ")
-        objectSummary = narration; sceneDescription = narration; liveNarration = narration
-
-        if let primary = sorted.first {
-            primaryCallout = primary.label
-
-            // Hazard from hazard objects or proximity
-            if sorted.contains(where: { $0.category == .hazard }) {
-                estimatedHazard = .warn
-            } else if estimatedNearestFeet < 5 {
-                estimatedHazard = .warn
-            } else {
-                estimatedHazard = .safe
+        objects.sort { a, b in
+            if a.category.priority != b.category.priority {
+                return a.category.priority > b.category.priority
             }
+            return (a.distanceMeters ?? 99) < (b.distanceMeters ?? 99)
+        }
 
-            // Safe direction is away from the primary obstacle
-            estimatedDirection = primary.region.opposite
+        sceneObjects = objects
+        personCount = objects.filter { $0.category == .person && $0.label != "hand" }.count
+        detectedText = objects.first(where: { $0.category == .text })?.label ?? ""
+
+        // Vision-only fallback state (no LiDAR devices)
+        let nearestObj = objects
+            .filter { $0.category != .text && $0.label != "hand" }
+            .compactMap { o in o.distanceMeters.map { (o, $0) } }
+            .min { $0.1 < $1.1 }
+
+        if let (obj, meters) = nearestObj {
+            estimatedNearestFeet = meters * 3.28084
+            estimatedHazard = DistanceThreshold.hazardLevel(for: meters)
+            estimatedDirection = estimatedHazard == .safe ? .center : obj.region.opposite
         } else {
-            primaryCallout = ""; estimatedHazard = .safe; estimatedDirection = .center
+            estimatedNearestFeet = .infinity
+            estimatedHazard = .safe
+            estimatedDirection = .center
         }
+
+        // Status line for the HUD
+        let parts = objects.prefix(4).map { obj -> String in
+            if let ft = obj.estimatedFeet, obj.category != .text {
+                return "\(obj.label) \(Int(ft))ft"
+            }
+            return obj.category == .text ? "\"\(obj.label)\"" : obj.label
+        }
+        objectSummary = parts.joined(separator: " · ")
     }
 
     // MARK: - Helpers
 
-    nonisolated private func isReadable(_ text: String) -> Bool {
+    nonisolated private static func isReadable(_ text: String) -> Bool {
         let good = text.filter { $0.isLetter || $0.isNumber || $0.isWhitespace }.count
         return Double(good) / Double(max(text.count, 1)) > 0.7
     }
@@ -654,8 +494,182 @@ final class VisionAnalyzer: ObservableObject {
 
     nonisolated private static func clean(_ id: String) -> String {
         let l = id.lowercased()
-        if let m = labelMap[l] { return m }
-        if let m = labelMap[id] { return m }
-        return id.replacingOccurrences(of: "_", with: " ").lowercased()
+        if let mapped = labelMap[l] { return mapped }
+        return l.replacingOccurrences(of: "_", with: " ")
+    }
+
+    nonisolated private static func classifyHazard(_ identifier: String) -> HazardType? {
+        let lower = identifier.lowercased()
+        if lower.contains("stair") || lower.contains("escalat") { return .stairs }
+        if lower.contains("curb") || lower.contains("ledge") { return .curb }
+        if lower.contains("cliff") || lower.contains("hole") || lower.contains("pit") { return .dropOff }
+        if vehicleKeywords.contains(where: { lower.contains($0) }) { return .movingHazard }
+        if lower.contains("bicycle") || lower.contains("bike") { return .movingHazard }
+        if lower.contains("pole") || lower.contains("bollard") || lower.contains("hydrant") ||
+           lower.contains("cone") || lower.contains("barricade") { return .obstacle }
+        if lower.contains("puddle") || lower.contains("wet") || lower.contains("slippery") { return .obstacle }
+        return nil
+    }
+}
+
+// MARK: - ObjectTracker
+
+/// IoU tracker with confirmation gating. An object must be re-detected
+/// across frames before it exists; positions/distances are EMA-smoothed;
+/// closing speed comes from the distance derivative.
+@MainActor
+final class ObjectTracker {
+
+    struct Measurement {
+        let label: String
+        let confidence: Float
+        let boundingBox: CGRect
+        let category: SceneObject.ObjectCategory
+        let hazardType: HazardType?
+        let distanceMeters: Float?
+        let distanceIsMeasured: Bool
+        let bearingDegrees: Float
+    }
+
+    struct Track {
+        let id: UUID
+        var label: String
+        var labelVotes: [String: Int]
+        var confidence: Float
+        var boundingBox: CGRect
+        var category: SceneObject.ObjectCategory
+        var hazardType: HazardType?
+        var distanceMeters: Float?
+        var distanceIsMeasured: Bool
+        var bearingDegrees: Float
+        var closingSpeed: Float
+        var framesSeen: Int
+        var missedFrames: Int
+        var firstSeen: Date
+        var lastMeasuredDistance: (value: Float, at: Date)?
+
+        var isConfirmed: Bool {
+            // Text is precise on one hit; everything else needs two.
+            category == .text ? framesSeen >= 1 : framesSeen >= 2
+        }
+    }
+
+    private var tracks: [Track] = []
+
+    func reset() { tracks.removeAll() }
+
+    func update(with measurements: [Measurement]) -> [Track] {
+        let now = Date()
+        var unmatched = measurements
+        var matchedTrackIDs = Set<UUID>()
+
+        // Pass 1: same-label IoU. Pass 2: any-label high IoU (classifier
+        // flicker: "cup" one frame, "mug" the next — same object).
+        for pass in 0..<2 {
+            let iouFloor: CGFloat = pass == 0 ? 0.2 : 0.45
+            var stillUnmatched: [Measurement] = []
+
+            for m in unmatched {
+                var bestIdx: Int?
+                var bestIoU: CGFloat = iouFloor
+                for (i, t) in tracks.enumerated() {
+                    guard !matchedTrackIDs.contains(t.id) else { continue }
+                    guard t.category == m.category else { continue }
+                    if pass == 0 && t.label != m.label { continue }
+                    let iou = Self.iou(t.boundingBox, m.boundingBox)
+                    if iou > bestIoU { bestIoU = iou; bestIdx = i }
+                }
+
+                if let i = bestIdx {
+                    apply(measurement: m, to: &tracks[i], now: now)
+                    matchedTrackIDs.insert(tracks[i].id)
+                } else {
+                    stillUnmatched.append(m)
+                }
+            }
+            unmatched = stillUnmatched
+        }
+
+        // New tracks for whatever's left.
+        for m in unmatched {
+            tracks.append(Track(
+                id: UUID(),
+                label: m.label,
+                labelVotes: [m.label: 1],
+                confidence: m.confidence,
+                boundingBox: m.boundingBox,
+                category: m.category,
+                hazardType: m.hazardType,
+                distanceMeters: m.distanceMeters,
+                distanceIsMeasured: m.distanceIsMeasured,
+                bearingDegrees: m.bearingDegrees,
+                closingSpeed: 0,
+                framesSeen: 1,
+                missedFrames: 0,
+                firstSeen: now,
+                lastMeasuredDistance: m.distanceMeters.map { ($0, now) }
+            ))
+        }
+
+        // Age out the unmatched.
+        for i in tracks.indices where !matchedTrackIDs.contains(tracks[i].id) {
+            tracks[i].missedFrames += 1
+        }
+        tracks.removeAll { track in
+            let limit = track.category == .person ? 8 : 5
+            return track.missedFrames > limit
+        }
+
+        return tracks.filter { $0.isConfirmed && $0.missedFrames == 0 }
+    }
+
+    private func apply(measurement m: Measurement, to track: inout Track, now: Date) {
+        let boxAlpha: CGFloat = 0.45
+        track.boundingBox = CGRect(
+            x: track.boundingBox.minX + (m.boundingBox.minX - track.boundingBox.minX) * boxAlpha,
+            y: track.boundingBox.minY + (m.boundingBox.minY - track.boundingBox.minY) * boxAlpha,
+            width: track.boundingBox.width + (m.boundingBox.width - track.boundingBox.width) * boxAlpha,
+            height: track.boundingBox.height + (m.boundingBox.height - track.boundingBox.height) * boxAlpha
+        )
+        track.bearingDegrees += (m.bearingDegrees - track.bearingDegrees) * 0.5
+        track.confidence = max(m.confidence, track.confidence * 0.9)
+        track.framesSeen += 1
+        track.missedFrames = 0
+        if let h = m.hazardType { track.hazardType = h }
+
+        // Majority label vote
+        track.labelVotes[m.label, default: 0] += 1
+        if let winner = track.labelVotes.max(by: { $0.value < $1.value }) {
+            track.label = winner.key
+        }
+
+        // Distance + closing speed (only from measured LiDAR pairs)
+        if let newDist = m.distanceMeters {
+            if let old = track.distanceMeters {
+                track.distanceMeters = old + (newDist - old) * 0.5
+            } else {
+                track.distanceMeters = newDist
+            }
+            if m.distanceIsMeasured, let last = track.lastMeasuredDistance {
+                let dt = Float(now.timeIntervalSince(last.at))
+                if dt > 0.1 {
+                    let speed = (last.value - newDist) / dt
+                    track.closingSpeed += (speed - track.closingSpeed) * 0.4
+                }
+            }
+            if m.distanceIsMeasured {
+                track.lastMeasuredDistance = (newDist, now)
+                track.distanceIsMeasured = true
+            }
+        }
+    }
+
+    nonisolated private static func iou(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let inter = a.intersection(b)
+        guard !inter.isNull, inter.width > 0, inter.height > 0 else { return 0 }
+        let interArea = inter.width * inter.height
+        let unionArea = a.width * a.height + b.width * b.height - interArea
+        guard unionArea > 0 else { return 0 }
+        return interArea / unionArea
     }
 }

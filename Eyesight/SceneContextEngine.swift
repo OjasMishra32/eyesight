@@ -101,8 +101,8 @@ final class SceneContextEngine: ObservableObject {
 
         var guidance: String? {
             switch self {
-            case .dark:   return "It's very dark. Move slowly and use caution."
-            case .dim:    return "Lighting is dim. My detection may be less accurate."
+            case .dark:   return "Very dark. Sensing degraded."
+            case .dim:    return "Dim light."
             case .normal: return nil
             case .bright: return nil
             }
@@ -173,16 +173,22 @@ final class SceneContextEngine: ObservableObject {
 
     // MARK: - Room Type Detection
 
-    func updateFromSceneObjects(_ objects: [SceneObject], meshFeatures: [SceneMeshAnalyzer.RoomFeature]) {
+    func updateFromSceneObjects(_ objects: [SceneObject],
+                                meshFeatures: [SceneMeshAnalyzer.RoomFeature],
+                                contextLabels: [(label: String, confidence: Float)] = []) {
         let now = Date()
         guard now.timeIntervalSince(lastRoomUpdate) > 3.0 else { return }
         lastRoomUpdate = now
 
-        // Collect scene evidence
+        // Collect scene evidence from tracked objects plus whole-image
+        // classification labels (which is where scene-level labels belong —
+        // they are context, not positioned objects).
         var evidence: [RoomType: Int] = [:]
 
-        for obj in objects {
-            let lower = obj.label.lowercased()
+        let labelStream = objects.map { ($0.label.lowercased(), Float(1.0)) }
+            + contextLabels.map { ($0.label.lowercased(), $0.confidence) }
+
+        for (lower, _) in labelStream {
 
             // Kitchen evidence
             if ["oven", "microwave", "fridge", "refrigerator", "sink", "kitchen", "stove", "blender", "toaster", "dishwasher"].contains(where: { lower.contains($0) }) {

@@ -2,9 +2,9 @@
 //  SettingsView.swift
 //  Eyesight
 //
-//  Premium settings panel with glassmorphism accents.
-//  Grouped sections: Guidance, Speech, Haptics, Display, Privacy, About.
-//  All persisted via UserDefaults through EyesightEngine. VoiceOver-first.
+//  Grouped sections: Guidance, Speech (voice picker + rate), Haptics,
+//  Display, Privacy, About. Persisted via UserDefaults through the
+//  engine and managers. VoiceOver-first.
 //
 
 import SwiftUI
@@ -27,29 +27,12 @@ struct SettingsView: View {
                         }
                     }
                     .accessibilityLabel("Guidance mode")
-                    .accessibilityHint("Choose how much information Eyesight announces")
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Verbosity")
-                            Spacer()
-                            Text(verbosityLabel)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(accentCyan.opacity(0.7))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(accentCyan.opacity(0.1)))
-                        }
-                        Slider(value: $engine.verbosity, in: 0...1, step: 0.1)
-                            .tint(accentCyan)
-                            .accessibilityLabel("Verbosity")
-                            .accessibilityValue(verbosityLabel)
-                    }
+                    .accessibilityHint("How much Eyesight announces")
                 } header: {
                     Label("Guidance", systemImage: "eye.fill")
                         .foregroundStyle(accentCyan)
                 } footer: {
-                    Text("Minimal: hazards only. Standard: hazards + key objects. Exploratory: everything nearby.")
+                    Text("Minimal: hazards only. Standard: hazards, people, doors, close objects. Explore: everything, including signs and room names.")
                 }
 
                 // MARK: - Speech
@@ -57,16 +40,40 @@ struct SettingsView: View {
                     Toggle("Voice Announcements", isOn: $engine.speechManager.isEnabled)
                         .tint(accentCyan)
                         .accessibilityLabel("Voice announcements")
-                        .accessibilityHint("Toggle spoken guidance on or off")
 
-                    HStack {
-                        Text("Voice")
-                        Spacer()
-                        Text(engine.speechManager.voiceName)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
+                    Picker("Voice", selection: Binding(
+                        get: {
+                            engine.speechManager.availableVoices
+                                .first { $0.name == engine.speechManager.voiceName }?.id ?? ""
+                        },
+                        set: { engine.speechManager.selectVoice(identifier: $0) }
+                    )) {
+                        ForEach(engine.speechManager.availableVoices) { voice in
+                            Text("\(voice.name) · \(voice.quality)")
+                                .tag(voice.id)
+                        }
                     }
-                    .accessibilityLabel("Current voice: \(engine.speechManager.voiceName)")
+                    .accessibilityLabel("Voice: \(engine.speechManager.voiceName)")
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Speaking Rate")
+                            Spacer()
+                            Text(rateLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accentCyan.opacity(0.7))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(accentCyan.opacity(0.1)))
+                        }
+                        Slider(value: $engine.speechManager.rateMultiplier, in: 0.7...1.4, step: 0.05)
+                            .tint(accentCyan)
+                            .accessibilityLabel("Speaking rate")
+                            .accessibilityValue(rateLabel)
+                            .onChange(of: engine.speechManager.rateMultiplier) {
+                                engine.speechManager.speak("This is my speed.", priority: .high, interruptCurrent: true)
+                            }
+                    }
 
                     if engine.speechManager.needsVoiceDownload {
                         HStack(spacing: 10) {
@@ -76,7 +83,7 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Better Voice Available")
                                     .font(.subheadline.weight(.semibold))
-                                Text("Download Siri US Voice 2 in Settings → Accessibility → Spoken Content → Voices")
+                                Text("Download a Premium or Enhanced voice in Settings → Accessibility → Spoken Content → Voices, then come back here.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -97,7 +104,7 @@ struct SettingsView: View {
                     Toggle("Proximity Clicks", isOn: $engine.hapticsManager.audioClicksEnabled)
                         .tint(accentCyan)
                         .accessibilityLabel("Proximity audio clicks")
-                        .accessibilityHint("Audio clicking that speeds up as obstacles get closer")
+                        .accessibilityHint("Clicks speed up as obstacles get closer")
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -135,17 +142,16 @@ struct SettingsView: View {
                     Toggle("AR Overlay", isOn: $engine.arOverlayEnabled)
                         .tint(accentCyan)
                         .accessibilityLabel("AR camera overlay")
-                        .accessibilityHint("Visual overlay showing path and object outlines. Not required for core use.")
+                        .accessibilityHint("Visual overlay for sighted helpers. Not needed for audio guidance.")
 
-                    Toggle("OCR Text Detection", isOn: $engine.visionAnalyzer.ocrEnabled)
+                    Toggle("Read Signs & Text", isOn: $engine.visionAnalyzer.ocrEnabled)
                         .tint(accentCyan)
-                        .accessibilityLabel("Text detection")
-                        .accessibilityHint("Detect and read text and signs in the environment")
+                        .accessibilityLabel("Sign and text reading")
                 } header: {
                     Label("Display", systemImage: "eye.trianglebadge.exclamationmark")
                         .foregroundStyle(accentCyan)
                 } footer: {
-                    Text("AR overlay is optional. Disable to save battery. All core navigation works through audio and haptics alone.")
+                    Text("The AR overlay is optional — all navigation works through audio and haptics alone.")
                 }
 
                 // MARK: - Privacy
@@ -162,14 +168,14 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("100% On-Device")
                                 .font(.subheadline.weight(.bold))
-                            Text("All processing happens on your iPhone. No data is sent to any server. No camera frames are stored.")
+                            Text("All processing happens on your iPhone. No data leaves the device. No frames are stored.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     .padding(.vertical, 4)
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel("Privacy: All processing is 100% on-device. No data is sent anywhere.")
+                    .accessibilityLabel("Privacy: all processing is on-device. Nothing is sent anywhere.")
                 } header: {
                     Label("Privacy", systemImage: "lock.fill")
                         .foregroundStyle(.green)
@@ -180,15 +186,15 @@ struct SettingsView: View {
                     HStack {
                         Text("Version")
                         Spacer()
-                        Text("2.0")
+                        Text("3.0")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
                     }
 
                     HStack {
-                        Text("Detection Labels")
+                        Text("Detection")
                         Spacer()
-                        Text("1000+")
+                        Text("Vision + LiDAR fusion")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(accentCyan.opacity(0.7))
                             .padding(.horizontal, 8)
@@ -226,14 +232,18 @@ struct SettingsView: View {
                     .accessibilityLabel("Save settings and close")
                 }
             }
+            .onAppear {
+                engine.speechManager.refreshVoices()
+            }
         }
         .preferredColorScheme(.dark)
     }
 
-    private var verbosityLabel: String {
-        if engine.verbosity < 0.25 { return "Quiet" }
-        if engine.verbosity < 0.5 { return "Low" }
-        if engine.verbosity < 0.75 { return "Medium" }
-        return "Talkative"
+    private var rateLabel: String {
+        let r = engine.speechManager.rateMultiplier
+        if r < 0.85 { return "Relaxed" }
+        if r < 1.05 { return "Normal" }
+        if r < 1.25 { return "Brisk" }
+        return "Fast"
     }
 }

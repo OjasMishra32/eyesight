@@ -173,7 +173,7 @@ struct ContentView: View {
             }
             Button("Later", role: .cancel) { }
         } message: {
-            Text("Eyesight works best with Apple's natural Siri voices. Go to Settings > Accessibility > Spoken Content > Voices to download Siri Voice 2 for free.")
+            Text("Eyesight sounds far more natural with a Premium or Enhanced voice. Download one free in Settings > Accessibility > Spoken Content > Voices, then pick it in Eyesight's settings.")
         }
     }
 
@@ -407,7 +407,7 @@ struct ContentView: View {
                             .foregroundStyle(.white.opacity(0.35))
                     }
 
-                    Text(obj.region.spokenDirection)
+                    Text(obj.clock.spoken)
                         .font(.system(size: 8, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.2))
                 }

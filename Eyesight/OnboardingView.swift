@@ -140,11 +140,11 @@ struct OnboardingView: View {
 
             // Features
             VStack(spacing: 12) {
-                featureRow(icon: "shield.checkered", title: "Obstacle Detection", desc: "Stairs, curbs, drop-offs, vehicles")
-                featureRow(icon: "eye.circle.fill", title: "1000+ Object Labels", desc: "Detects and names everything it sees")
-                featureRow(icon: "hand.point.up.braille.fill", title: "Haptic Feedback", desc: "Feel your surroundings through touch")
-                featureRow(icon: "waveform", title: "Natural AI Voice", desc: "Varied, conversational guidance")
-                featureRow(icon: "hand.raised.fill", title: "Hand Task Guidance", desc: "Helps you interact with doors, switches")
+                featureRow(icon: "shield.checkered", title: "Collision Guard", desc: "LiDAR checks your path 20 times a second")
+                featureRow(icon: "eye.circle.fill", title: "Knows What It Sees", desc: "People, vehicles, objects — with real distances")
+                featureRow(icon: "clock.fill", title: "Clock-Face Callouts", desc: "\"Person, 12 o'clock, 8 feet\"")
+                featureRow(icon: "scope", title: "Find Mode", desc: "Say \"find the door\" — it guides your hand to it")
+                featureRow(icon: "hand.point.up.braille.fill", title: "Haptic Feedback", desc: "Feel obstacles through vibration")
                 featureRow(icon: "lock.shield.fill", title: "100% On-Device", desc: "Private. No cloud. No internet needed.")
             }
             .padding(.horizontal, 24)
@@ -152,7 +152,7 @@ struct OnboardingView: View {
             Spacer()
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Welcome to Eyesight. Your intelligent mobility companion. Features include 1000+ object detection, obstacle detection, haptic feedback, natural AI voice, hand task guidance, and 100% on-device processing.")
+        .accessibilityLabel("Welcome to Eyesight. A collision guard that checks your path twenty times a second, recognizes people, vehicles and objects with real distances, calls them out clock-face style, finds things on request, and runs entirely on your device.")
     }
 
     private var modePage: some View {

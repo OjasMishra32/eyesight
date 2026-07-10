@@ -2,14 +2,23 @@
 //  EyesightEngine.swift
 //  Eyesight
 //
-//  Central orchestrator. Manages ARSession, WorldModel fusion,
-//  SceneContextEngine (room/light/color/emergency/breadcrumbs),
-//  guidance modes, thermal monitoring, tracking state, and
-//  all sub-engines. Integrates AccessibilityCoordinator.
+//  Central orchestrator. Three perception loops at different rates,
+//  one guidance brain:
+//
+//    depth field  ~20 Hz  — collision authority (direct LiDAR samples)
+//    mesh         ~10 Hz  — structure (stairs, doors, walls, drop-offs)
+//    vision       ~3 Hz   — identity (people, vehicles, objects, signs)
+//
+//  Vision boxes are fused with LiDAR distances via the injected depth
+//  sampler. On non-LiDAR devices the engine falls back to vision-only
+//  mode with the ultra-wide lens (the ultra-wide format cannot be
+//  combined with sceneDepth — doing so kills the AR session, which is
+//  exactly what the old code did on every LiDAR phone).
 //
 
 import ARKit
 import Combine
+import UIKit
 
 @MainActor
 final class EyesightEngine: NSObject, ObservableObject {
@@ -26,12 +35,13 @@ final class EyesightEngine: NSObject, ObservableObject {
     @Published var dropOffWarning: Bool = false
     @Published var trackingState: TrackingState = .normal
 
-    // 3D Room State
+    // Structure
     @Published var meshFeatures: [SceneMeshAnalyzer.RoomFeature] = []
     @Published var isIndoors: Bool = false
     @Published var walkableWidth: Float = 10.0
     @Published var stairsDetected: Bool = false
     @Published var dropOffDetected: Bool = false
+    @Published var depthCoverage: Float = 1.0
 
     // Scene
     @Published var sceneObjects: [SceneObject] = []
@@ -43,9 +53,6 @@ final class EyesightEngine: NSObject, ObservableObject {
     // Guidance
     @Published var guidanceMode: GuidanceMode = .standard {
         didSet { guidanceEngine.guidanceMode = guidanceMode }
-    }
-    @Published var verbosity: Float = 0.5 {
-        didSet { guidanceEngine.verbosity = verbosity }
     }
     @Published var arOverlayEnabled: Bool = true
 
@@ -67,22 +74,16 @@ final class EyesightEngine: NSObject, ObservableObject {
     let accessibilityCoordinator = AccessibilityCoordinator()
     let sceneContext = SceneContextEngine()
 
-    // MARK: - Internal
-
     let arSession = ARSession()
+    let depthField = DepthFieldAnalyzer()
     private let meshAnalyzer = SceneMeshAnalyzer()
     var visionAnalyzer = VisionAnalyzer()
     private var cancellables = Set<AnyCancellable>()
 
     private var frameCount: Int = 0
-    private let depthFrameSkip = 2
-    private let visionFrameSkip = 5
-
-    // Thermal monitoring
     private var thermalTimer: Timer?
-
-    // Emergency handling
     private var lastEmergencyTime: Date = .distantPast
+    private var meshNearestCache: Float = .infinity
 
     // MARK: - Init
 
@@ -95,12 +96,15 @@ final class EyesightEngine: NSObject, ObservableObject {
         locationManager.requestPermission()
         observeSceneContext()
 
-        // Load saved preferences
+        // Vision gets metric distances straight from the LiDAR depth map.
+        visionAnalyzer.depthSampler = { [weak self] rect in
+            self?.depthField.sampleDistanceMeters(visionRect: rect)
+        }
+
         if let savedMode = UserDefaults.standard.string(forKey: "guidanceMode"),
            let mode = GuidanceMode(rawValue: savedMode) {
             guidanceMode = mode
         }
-        verbosity = UserDefaults.standard.object(forKey: "verbosity") as? Float ?? 0.5
         arOverlayEnabled = UserDefaults.standard.object(forKey: "arOverlay") as? Bool ?? true
         hapticsManager.intensityMultiplier = UserDefaults.standard.object(forKey: "hapticIntensity") as? Float ?? 1.0
         hasCompletedOnboarding = UserDefaults.standard.bool(forKey: "onboardingComplete")
@@ -115,24 +119,15 @@ final class EyesightEngine: NSObject, ObservableObject {
 
     private func setupVoiceAssistant() {
         voiceAssistant.sceneContext = { [weak self] in
-            guard let self = self else {
-                return VoiceAssistant.SceneSnapshot(
-                    objects: [], meshFeatures: [], nearestFeet: .infinity,
-                    isIndoors: false, narration: "", direction: .center,
-                    hazard: .safe, locationName: "", heading: "—", stepCount: 0,
-                    roomType: .unknown, lightLevel: .normal, dominantColors: [],
-                    activity: .standing, breadcrumbCount: 0,
-                    backtrackDescription: "No path recorded.", stairsDetected: false,
-                    dropOffDetected: false, detectedText: ""
-                )
+            guard let self else {
+                return VoiceAssistant.SceneSnapshot.empty
             }
-            let feet = DistanceThreshold.feet(from: self.nearestMeters)
             return VoiceAssistant.SceneSnapshot(
                 objects: self.visionAnalyzer.sceneObjects,
                 meshFeatures: self.meshFeatures,
-                nearestFeet: feet,
+                nearestFeet: DistanceThreshold.feet(from: self.nearestMeters),
+                clearAheadFeet: self.clearAheadFeet(),
                 isIndoors: self.isIndoors,
-                narration: self.visionAnalyzer.liveNarration,
                 direction: self.direction,
                 hazard: self.hazardLevel,
                 locationName: self.locationManager.locationName,
@@ -141,7 +136,6 @@ final class EyesightEngine: NSObject, ObservableObject {
                 roomType: self.sceneContext.roomType,
                 lightLevel: self.sceneContext.lightLevel,
                 dominantColors: self.sceneContext.dominantColors,
-                activity: self.sceneContext.activity,
                 breadcrumbCount: self.sceneContext.breadcrumbs.count,
                 backtrackDescription: self.sceneContext.backtrackDescription(),
                 stairsDetected: self.stairsDetected,
@@ -151,18 +145,33 @@ final class EyesightEngine: NSObject, ObservableObject {
         }
 
         voiceAssistant.systemControl = { [weak self] command in
-            guard let self = self else { return }
+            guard let self else { return }
             switch command {
             case .setTarget(let target):
                 self.guidanceEngine.setTarget(target)
             case .clearTarget:
                 self.guidanceEngine.clearTarget()
+            case .startScan:
+                self.startHoldToScan()
             }
         }
 
         voiceAssistant.speakResponse = { [weak self] text in
-            self?.speechManager.speak(text, interrupt: true)
+            self?.speechManager.speak(text, priority: .high, interruptCurrent: true)
         }
+
+        voiceAssistant.audioSessionRestore = { [weak self] in
+            self?.speechManager.reassertPlaybackSession()
+        }
+    }
+
+    private func clearAheadFeet() -> Float {
+        let field = depthField.latest
+        guard field.sectorDistances.count == 7 else {
+            return DistanceThreshold.feet(from: nearestMeters)
+        }
+        let corridor = min(field.sectorDistances[2], field.sectorDistances[3], field.sectorDistances[4])
+        return DistanceThreshold.feet(from: min(corridor, nearestMeters))
     }
 
     // MARK: - Scene Context Observation
@@ -171,24 +180,19 @@ final class EyesightEngine: NSObject, ObservableObject {
         sceneContext.$emergencyTriggered
             .receive(on: RunLoop.main)
             .sink { [weak self] triggered in
-                guard let self = self, triggered else { return }
+                guard let self, triggered else { return }
                 let now = Date()
                 guard now.timeIntervalSince(self.lastEmergencyTime) > 10 else { return }
                 self.lastEmergencyTime = now
 
-                // Emergency shake detected
                 self.hapticsManager.playHazardPattern(.dropOff)
-                var msg = "Emergency mode activated. "
+                var msg = "Emergency."
                 if !self.locationManager.locationName.isEmpty {
-                    msg += "You are near \(self.locationManager.locationName). "
+                    msg += " Near \(self.locationManager.locationName)."
                 }
-                msg += "Heading \(self.locationManager.headingString). "
-                if self.hazardLevel == .danger {
-                    msg += "Warning: immediate obstacle nearby. "
-                } else {
-                    msg += "Area appears clear. "
-                }
-                self.speechManager.speak(msg, interrupt: true)
+                msg += " Heading \(self.locationManager.headingString)."
+                msg += self.hazardLevel == .danger ? " Obstacle close." : " Area clear."
+                self.speechManager.speak(msg, priority: .critical)
                 self.accessibilityCoordinator.announce(msg, priority: .danger)
             }
             .store(in: &cancellables)
@@ -197,9 +201,9 @@ final class EyesightEngine: NSObject, ObservableObject {
             .removeDuplicates()
             .receive(on: RunLoop.main)
             .sink { [weak self] level in
-                guard let self = self, self.isRunning else { return }
+                guard let self, self.isRunning else { return }
                 if let guidance = level.guidance {
-                    self.speechManager.speak(guidance, interrupt: false)
+                    self.speechManager.speak(guidance, priority: .low, key: "light")
                 }
             }
             .store(in: &cancellables)
@@ -210,39 +214,45 @@ final class EyesightEngine: NSObject, ObservableObject {
     func start() {
         guard !isRunning else { return }
 
-        let config = ARWorldTrackingConfiguration()
-
-        if depthSupported && ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
-            config.frameSemantics.insert(.sceneDepth)
-            config.sceneReconstruction = .meshWithClassification
-            config.environmentTexturing = .automatic
-            mode = .depth
-            statusText = "LiDAR Room Mapping active"
-        } else {
-            mode = .vision
-            statusText = "Camera active"
-        }
-
-        // Enable light estimation for scene context
-        config.isLightEstimationEnabled = true
-
-        // Select Ultra-Wide camera if available for maximum field of view (ideal for hallways/close objects)
-        if #available(iOS 14.5, *), let ultraWideFormat = ARWorldTrackingConfiguration.supportedVideoFormats.first(where: { $0.captureDeviceType == .builtInUltraWideCamera }) {
-            config.videoFormat = ultraWideFormat
-            activeLens = "ULTRA-WIDE"
-        } else if let bestFormat = ARWorldTrackingConfiguration.supportedVideoFormats.first {
-            config.videoFormat = bestFormat // Fallback: First = highest resolution wide
-            activeLens = "WIDE"
-        }
-
-        arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+        arSession.run(makeConfiguration(), options: [.resetTracking, .removeExistingAnchors])
         isRunning = true
         frameCount = 0
+        statusText = mode == .depth ? "LiDAR mapping" : "Camera active"
         locationManager.start()
         startThermalMonitoring()
 
         guidanceEngine.announceStart(mode: mode)
-        accessibilityCoordinator.announceScreenChange("Eyesight is now active. \(mode.label) mode.")
+        accessibilityCoordinator.announceScreenChange("Eyesight active. \(mode.label).")
+    }
+
+    private func makeConfiguration() -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+
+        if depthSupported {
+            config.frameSemantics.insert(.sceneDepth)
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+                config.frameSemantics.insert(.smoothedSceneDepth)
+            }
+            if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+                config.sceneReconstruction = .meshWithClassification
+            }
+            mode = .depth
+            activeLens = "WIDE"
+            // sceneDepth is registered to the wide camera — never combine
+            // it with the ultra-wide video format.
+        } else {
+            mode = .vision
+            if let ultraWide = ARWorldTrackingConfiguration.supportedVideoFormats
+                .first(where: { $0.captureDeviceType == .builtInUltraWideCamera }) {
+                config.videoFormat = ultraWide
+                activeLens = "ULTRA-WIDE"
+            } else {
+                activeLens = "WIDE"
+            }
+        }
+
+        config.isLightEstimationEnabled = true
+        return config
     }
 
     func stop() {
@@ -253,8 +263,10 @@ final class EyesightEngine: NSObject, ObservableObject {
         statusText = "Paused"
 
         guidanceEngine.announceStop()
+        guidanceEngine.reset()
         meshAnalyzer.reset()
         visionAnalyzer.reset()
+        depthField.reset()
         worldModel.reset()
         sceneContext.reset()
         hapticsManager.stop()
@@ -263,6 +275,7 @@ final class EyesightEngine: NSObject, ObservableObject {
         stopThermalMonitoring()
 
         nearestMeters = .infinity
+        meshNearestCache = .infinity
         direction = .center
         hazardLevel = .safe
         dropOffWarning = false
@@ -276,22 +289,19 @@ final class EyesightEngine: NSObject, ObservableObject {
         sceneDescription = ""
         detectedText = ""
         personCount = 0
+        depthCoverage = 1.0
     }
 
     func recenter() {
         guard isRunning else { return }
-        let config = ARWorldTrackingConfiguration()
-        if depthSupported && ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
-            config.frameSemantics.insert(.sceneDepth)
-            config.sceneReconstruction = .meshWithClassification
-        }
-        config.isLightEstimationEnabled = true
-        arSession.run(config, options: [.resetTracking, .removeExistingAnchors])
+        arSession.run(makeConfiguration(), options: [.resetTracking, .removeExistingAnchors])
         meshAnalyzer.reset()
         visionAnalyzer.reset()
+        depthField.reset()
         worldModel.reset()
+        guidanceEngine.reset()
         statusText = "Recentered"
-        speechManager.speak("Recentered.", interrupt: true)
+        speechManager.speak("Recentered.", priority: .high)
     }
 
     // MARK: - Hold-to-Scan
@@ -320,11 +330,10 @@ final class EyesightEngine: NSObject, ObservableObject {
         thermalTimer = nil
     }
 
-    // MARK: - Save Preferences
+    // MARK: - Preferences
 
     func savePreferences() {
         UserDefaults.standard.set(guidanceMode.rawValue, forKey: "guidanceMode")
-        UserDefaults.standard.set(verbosity, forKey: "verbosity")
         UserDefaults.standard.set(arOverlayEnabled, forKey: "arOverlay")
         UserDefaults.standard.set(hapticsManager.intensityMultiplier, forKey: "hapticIntensity")
     }
@@ -352,7 +361,7 @@ final class EyesightEngine: NSObject, ObservableObject {
             .sink { [weak self] objects in self?.sceneObjects = objects }
             .store(in: &cancellables)
 
-        visionAnalyzer.$sceneDescription
+        visionAnalyzer.$objectSummary
             .receive(on: RunLoop.main)
             .sink { [weak self] desc in self?.sceneDescription = desc }
             .store(in: &cancellables)
@@ -367,7 +376,6 @@ final class EyesightEngine: NSObject, ObservableObject {
             .sink { [weak self] count in self?.personCount = count }
             .store(in: &cancellables)
 
-        // Wire user motion state to haptics — suppress pulsing when standing still
         sceneContext.$activity
             .receive(on: RunLoop.main)
             .sink { [weak self] (activity: SceneContextEngine.UserActivity) in
@@ -376,7 +384,6 @@ final class EyesightEngine: NSObject, ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Wire room context to guidance engine for room-change narration
         sceneContext.$roomType
             .receive(on: RunLoop.main)
             .sink { [weak self] room in
@@ -392,60 +399,46 @@ extension EyesightEngine: @preconcurrency ARSessionDelegate {
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         frameCount += 1
-
-        // Update tracking state
         updateTrackingState(frame.camera.trackingState)
 
         let thermalSkip = worldModel.thermalLevel.frameSkipMultiplier
 
-        // Update scene context periodically (light, colors)
-        if frameCount % 15 == 0 {
-            sceneContext.updateLightLevel(from: frame)
-        }
-        if frameCount % 30 == 0 {
-            sceneContext.detectColors(from: frame.capturedImage)
-        }
-
-        // Drop breadcrumbs while walking
+        // Ambient context on a slow cadence.
+        if frameCount % 15 == 0 { sceneContext.updateLightLevel(from: frame) }
+        if frameCount % 30 == 0 { sceneContext.detectColors(from: frame.capturedImage) }
         if frameCount % 60 == 0 {
             let pos = frame.camera.transform.columns.3
             sceneContext.dropBreadcrumb(at: SIMD3(pos.x, pos.y, pos.z))
+            sceneContext.updateFromSceneObjects(
+                sceneObjects,
+                meshFeatures: meshFeatures,
+                contextLabels: visionAnalyzer.sceneContextLabels
+            )
         }
 
         switch mode {
         case .depth:
-            if frameCount % (depthFrameSkip * thermalSkip) == 0 { processDepthFrame(frame) }
-            if frameCount % (visionFrameSkip * thermalSkip) == 0 { processVisionFrame(frame) }
+            if frameCount % (3 * thermalSkip) == 0 { processDepthFieldFrame(frame) }
+            if frameCount % (6 * thermalSkip) == 0 { processMeshFrame(frame) }
+            if frameCount % (3 * thermalSkip) == 1 { processVisionFrame(frame) }
         case .vision:
             if frameCount % (3 * thermalSkip) == 0 { processVisionFrame(frame) }
-        }
-
-        // Update room type with scene objects + mesh features
-        if frameCount % 60 == 0 {
-            sceneContext.updateFromSceneObjects(sceneObjects, meshFeatures: meshFeatures)
         }
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
-        statusText = "AR Error"
+        statusText = "AR error — restarting"
         trackingState = .notAvailable
         guidanceEngine.updateTrackingState(.notAvailable)
-
         if isRunning {
-            let config = ARWorldTrackingConfiguration()
-            if depthSupported && ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
-                config.frameSemantics.insert(.sceneDepth)
-                config.sceneReconstruction = .meshWithClassification
-            }
-            config.isLightEstimationEnabled = true
-            session.run(config, options: [.resetTracking, .removeExistingAnchors])
+            session.run(makeConfiguration(), options: [.resetTracking, .removeExistingAnchors])
         }
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
         statusText = "Interrupted"
         trackingState = .limited(reason: "App interrupted")
-        guidanceEngine.updateTrackingState(.limited(reason: "App interrupted"))
+        guidanceEngine.updateTrackingState(trackingState)
     }
 
     func sessionInterruptionEnded(_ session: ARSession) {
@@ -468,7 +461,7 @@ extension EyesightEngine: @preconcurrency ARSessionDelegate {
             case .initializing: reasonStr = "Starting up"
             case .relocalizing: reasonStr = "Relocalizing"
             case .excessiveMotion: reasonStr = "Moving too fast"
-            case .insufficientFeatures: reasonStr = "Not enough visual features"
+            case .insufficientFeatures: reasonStr = "Low visual detail"
             @unknown default: reasonStr = "Unknown"
             }
             trackingState = .limited(reason: reasonStr)
@@ -478,37 +471,38 @@ extension EyesightEngine: @preconcurrency ARSessionDelegate {
 
     // MARK: - Frame Processing
 
-    private func processDepthFrame(_ frame: ARFrame) {
-        guard let anchors = arSession.currentFrame?.anchors.compactMap({ $0 as? ARMeshAnchor }), !anchors.isEmpty else {
-            if mode == .depth { statusText = "Scanning Room..." }
+    private func processDepthFieldFrame(_ frame: ARFrame) {
+        let field = depthField.analyze(frame: frame)
+        depthCoverage = field.coverage
+
+        nearestMeters = min(field.nearestDistance, meshNearestCache)
+        dropOffWarning = field.groundDropConfirmed || dropOffDetected
+
+        guidanceEngine.processDepthField(field, visionContext: visionAnalyzer.sceneObjects)
+
+        let roomStr = sceneContext.roomType != .unknown ? " · \(sceneContext.roomType.rawValue)" : ""
+        if nearestMeters < .infinity {
+            statusText = "\(DistanceThreshold.feetString(from: nearestMeters)) ahead\(roomStr)"
+        } else {
+            statusText = "Clear\(roomStr)"
+        }
+    }
+
+    private func processMeshFrame(_ frame: ARFrame) {
+        let anchors = frame.anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !anchors.isEmpty else {
+            if mode == .depth && meshFeatures.isEmpty { statusText = "Scanning room…" }
             return
         }
 
         let result = meshAnalyzer.analyze(anchors: anchors, cameraTransform: frame.camera.transform)
-        nearestMeters = result.nearestObstacleDistance
-        direction = result.safestDirection
-        dropOffWarning = result.dropOffDetected
+        meshNearestCache = result.nearestObstacleDistance
         meshFeatures = result.features
         isIndoors = result.isIndoors
         walkableWidth = result.walkablePathWidth
         stairsDetected = result.stairsDetected
         dropOffDetected = result.dropOffDetected
 
-        // Use FORWARD clear distance for display — this is what matters to the user
-        // "How far ahead can I walk?" not "how close is the side wall?"
-        let displayDist = result.forwardClearDistance < Float.infinity
-            ? result.forwardClearDistance : nearestMeters
-        let roomStr = sceneContext.roomType != .unknown ? " · \(sceneContext.roomType.rawValue)" : ""
-
-        if displayDist < Float.infinity {
-            let ftStr = DistanceThreshold.feetString(from: displayDist)
-            let desc = string(for: result.features.first?.classification)
-            statusText = "\(ftStr) ahead · \(desc)\(roomStr)"
-        } else {
-            statusText = "Clear ahead\(roomStr)"
-        }
-
-        // Fuse into WorldModel
         worldModel.fuse(
             meshResult: result,
             visionObjects: visionAnalyzer.sceneObjects,
@@ -518,9 +512,8 @@ extension EyesightEngine: @preconcurrency ARSessionDelegate {
 
         guidanceEngine.processMeshResult(result, visionContext: visionAnalyzer.sceneObjects)
 
-        // Accessibility announcements for critical hazards
         if result.dropOffDetected {
-            accessibilityCoordinator.announce("Drop-off detected ahead", priority: .danger)
+            accessibilityCoordinator.announce("Drop-off ahead", priority: .danger)
         }
         if result.stairsDetected {
             accessibilityCoordinator.announce("Stairs detected", priority: .hazard)
@@ -528,55 +521,35 @@ extension EyesightEngine: @preconcurrency ARSessionDelegate {
     }
 
     private func processVisionFrame(_ frame: ARFrame) {
-        visionAnalyzer.processFrame(frame.capturedImage)
+        // Horizontal FOV of the portrait view = FOV along the buffer's
+        // vertical axis (the frame is landscape; portrait swaps axes).
+        let fy = frame.camera.intrinsics[1][1]
+        let imageH = Float(frame.camera.imageResolution.height)
+        if fy > 0 {
+            visionAnalyzer.horizontalFOVDegrees = 2 * atan(imageH / (2 * fy)) * 180 / .pi
+        }
 
-        // Always update CV data for the overlay, regardless of mode
+        visionAnalyzer.processFrame(frame.capturedImage, orientation: .right)
+
         if mode == .vision {
             direction = visionAnalyzer.estimatedDirection
             hazardLevel = visionAnalyzer.estimatedHazard
             let estFeet = visionAnalyzer.estimatedNearestFeet
-            if estFeet < Float.infinity {
-                nearestMeters = estFeet / 3.28084
-                let ftStr = String(format: "%.0f ft", estFeet)
-                statusText = visionAnalyzer.objectSummary.isEmpty
-                    ? "\(ftStr) · Scanning" : "\(ftStr) · \(visionAnalyzer.objectSummary)"
-            } else {
-                nearestMeters = .infinity
-                statusText = visionAnalyzer.objectSummary.isEmpty ? "Scanning" : visionAnalyzer.objectSummary
-            }
+            nearestMeters = estFeet < .infinity ? estFeet / 3.28084 : .infinity
+            statusText = visionAnalyzer.objectSummary.isEmpty
+                ? "Scanning" : visionAnalyzer.objectSummary
+
+            worldModel.fuse(
+                meshResult: nil,
+                visionObjects: visionAnalyzer.sceneObjects,
+                nearestMeters: nearestMeters,
+                currentDirection: direction
+            )
         }
 
-        // Fuse into WorldModel continuously for AR overlay stability
-        worldModel.fuse(
-            meshResult: nil,
-            visionObjects: visionAnalyzer.sceneObjects,
-            nearestMeters: nearestMeters,
-            currentDirection: direction
-        )
-
-        // Pass vision to guidance engine. Guidance engine decides what to announce based on its own internal mode logic.
-        guidanceEngine.processVisionResult(
-            objects: visionAnalyzer.sceneObjects,
-            hazard: visionAnalyzer.estimatedHazard,
-            direction: visionAnalyzer.estimatedDirection,
+        guidanceEngine.processVisionObjects(
+            visionAnalyzer.sceneObjects,
             isVisionMode: mode == .vision
         )
-    }
-}
-
-extension EyesightEngine {
-    private func string(for classification: ARMeshClassification?) -> String {
-        guard let c = classification else { return "Clear" }
-        switch c {
-        case .wall: return "Wall"
-        case .floor: return "Floor"
-        case .ceiling: return "Ceiling"
-        case .table: return "Table"
-        case .seat: return "Seat"
-        case .window: return "Window"
-        case .door: return "Door"
-        case .none: fallthrough
-        @unknown default: return "Object"
-        }
     }
 }

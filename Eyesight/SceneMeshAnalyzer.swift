@@ -142,15 +142,19 @@ final class SceneMeshAnalyzer {
                 // This is the KEY fix: walls on your side in a hallway should NOT
                 // count as "nearest obstacle". Only things DIRECTLY AHEAD matter.
                 
-                if cls == .wall {
-                    // Walls: only count if within 45° forward cone (fwdDot > 0.7)
-                    // This means hallway side walls (90° off) are IGNORED for distance
-                    if fwdDot > 0.7 && dist < closestDist {
+                switch cls {
+                case .floor, .ceiling:
+                    break
+                case .wall:
+                    // Hallway side walls (90° off-axis) are not obstacles;
+                    // walls count only inside a ~53° forward cone.
+                    if fwdDot > 0.6 && dist < closestDist {
                         closestDist = dist
                     }
-                } else if cls == .door || cls == .table || cls == .seat {
-                    // Actual obstacles: use 60° forward cone (fwdDot > 0.5)
-                    // These are things you can physically walk into
+                default:
+                    // Everything else you can physically hit — door, table,
+                    // seat, window, and crucially `.none` (boxes, cabinets,
+                    // plants: most real furniture classifies as none).
                     if fwdDot > 0.5 && dist < closestDist {
                         closestDist = dist
                     }

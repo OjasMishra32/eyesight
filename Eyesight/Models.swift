@@ -2,14 +2,16 @@
 //  Models.swift
 //  Eyesight
 //
-//  Core data types for the Eyesight engine.
-//  Expanded: 5-way Direction, GuidanceMode, HazardType, WorldObject, TrackingState.
+//  Core data types. The callout grammar lives here: clock-face
+//  directions, distance phrasing, and speech priorities. One fixed
+//  grammar — "<what>, <clock>, <feet>" — so a listener learns it once
+//  and parses it instantly at high speech rates.
 //
 
 import SwiftUI
 import simd
 
-// MARK: - Direction (5-way)
+// MARK: - Direction (5-way, drives the UI arrow and mesh sectors)
 
 enum Direction: String, Sendable, CaseIterable {
     case farLeft, left, center, right, farRight
@@ -46,11 +48,11 @@ enum Direction: String, Sendable, CaseIterable {
 
     var spokenDirection: String {
         switch self {
-        case .farLeft:  return "on your left"
+        case .farLeft:  return "left"
         case .left:     return "slightly left"
         case .center:   return "ahead"
         case .right:    return "slightly right"
-        case .farRight: return "on your right"
+        case .farRight: return "right"
         }
     }
 
@@ -58,13 +60,13 @@ enum Direction: String, Sendable, CaseIterable {
         switch self {
         case .farLeft:  return "Turn left"
         case .left:     return "Bear left"
-        case .center:   return "Go straight"
+        case .center:   return "Straight"
         case .right:    return "Bear right"
         case .farRight: return "Turn right"
         }
     }
 
-    /// Convert from a right-dot value (-1..1) to a Direction
+    /// From dot products against the camera axes (mesh features).
     nonisolated static func from(rightDot: Float, forwardDot: Float) -> Direction {
         guard forwardDot > -0.2 else { return .center }
         if rightDot < -0.6 { return .farLeft }
@@ -74,24 +76,100 @@ enum Direction: String, Sendable, CaseIterable {
         return .center
     }
 
-    /// Convert from bounding box center X (0..1) to Direction
-    nonisolated static func from(boxCenterX: CGFloat) -> Direction {
-        if boxCenterX < 0.15 { return .farLeft }
-        if boxCenterX < 0.35 { return .left }
-        if boxCenterX > 0.85 { return .farRight }
-        if boxCenterX > 0.65 { return .right }
+    /// From a signed bearing in degrees (negative = left).
+    nonisolated static func from(bearingDegrees: Float) -> Direction {
+        if bearingDegrees < -35 { return .farLeft }
+        if bearingDegrees < -10 { return .left }
+        if bearingDegrees > 35  { return .farRight }
+        if bearingDegrees > 10  { return .right }
         return .center
     }
 
-    /// Opposite direction for evasion
     var opposite: Direction {
         switch self {
         case .farLeft: return .farRight
         case .left: return .right
-        case .center: return .right // default evasion
+        case .center: return .right
         case .right: return .left
         case .farRight: return .farLeft
         }
+    }
+}
+
+// MARK: - ClockDirection (spoken directions, O&M convention)
+
+/// Orientation-and-mobility standard: positions called as clock hours.
+/// 12 is dead ahead, 9 is hard left, 3 is hard right.
+enum ClockDirection: Int, Sendable, CaseIterable {
+    case nine = 9, ten = 10, eleven = 11, twelve = 12, one = 1, two = 2, three = 3
+
+    /// Signed bearing in degrees: 0 = ahead, negative = left, positive = right.
+    init(bearingDegrees: Float) {
+        switch bearingDegrees {
+        case ..<(-55):   self = .nine
+        case ..<(-27.5): self = .ten
+        case ..<(-9):    self = .eleven
+        case ...9:       self = .twelve
+        case ...27.5:    self = .one
+        case ...55:      self = .two
+        default:         self = .three
+        }
+    }
+
+    init(direction: Direction) {
+        switch direction {
+        case .farLeft:  self = .nine
+        case .left:     self = .ten
+        case .center:   self = .twelve
+        case .right:    self = .two
+        case .farRight: self = .three
+        }
+    }
+
+    var spoken: String { "\(rawValue) o'clock" }
+
+    var direction: Direction {
+        switch self {
+        case .nine:           return .farLeft
+        case .ten, .eleven:   return .left
+        case .twelve:         return .center
+        case .one, .two:      return .right
+        case .three:          return .farRight
+        }
+    }
+}
+
+// MARK: - Spoken distance phrasing
+
+enum Phrase {
+    /// One rounding rule for the whole app: exact under 10 ft,
+    /// nearest 5 to 30 ft, nearest 10 beyond.
+    static func feet(_ ft: Float) -> String {
+        if ft < 1.8 { return "arm's reach" }
+        if ft < 10 { return "\(Int(ft.rounded())) feet" }
+        if ft < 30 { return "\(Int((ft / 5).rounded()) * 5) feet" }
+        return "\(Int((ft / 10).rounded()) * 10) feet"
+    }
+
+    static func feet(meters: Float) -> String {
+        feet(meters * 3.28084)
+    }
+}
+
+// MARK: - SpeechPriority
+
+enum SpeechPriority: Int, Comparable, Sendable {
+    /// Life safety. Interrupts anything, bypasses all pacing.
+    case critical = 3
+    /// Navigation-relevant now (approaching person, door you asked for).
+    case high = 2
+    /// Awareness (new object, room change). Queues, coalesces.
+    case normal = 1
+    /// Ambient (reassurance, context). Dropped if anything else is talking.
+    case low = 0
+
+    static func < (lhs: SpeechPriority, rhs: SpeechPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
     }
 }
 
@@ -121,22 +199,6 @@ enum HazardLevel: Int, Comparable, Sendable {
         case .danger: return .red
         }
     }
-
-    var hapticInterval: TimeInterval {
-        switch self {
-        case .danger: return 0.15
-        case .warn:   return 0.4
-        case .safe:   return 0
-        }
-    }
-
-    var hapticIntensity: Float {
-        switch self {
-        case .danger: return 1.0
-        case .warn:   return 0.6
-        case .safe:   return 0.0
-        }
-    }
 }
 
 // MARK: - HazardType
@@ -148,6 +210,7 @@ enum HazardType: String, Sendable, CaseIterable {
     case curb          = "Curb"
     case dropOff       = "Drop-Off"
     case movingHazard  = "Moving Hazard"
+    case headLevel     = "Head Level"
 
     var priority: Int {
         switch self {
@@ -155,6 +218,7 @@ enum HazardType: String, Sendable, CaseIterable {
         case .movingHazard:  return 90
         case .stairsDown:    return 85
         case .stairs:        return 80
+        case .headLevel:     return 75
         case .curb:          return 70
         case .obstacle:      return 50
         }
@@ -163,33 +227,22 @@ enum HazardType: String, Sendable, CaseIterable {
     var sfSymbol: String {
         switch self {
         case .obstacle:     return "exclamationmark.triangle.fill"
-        case .stairs:       return "stairs"
-        case .stairsDown:   return "stairs"
+        case .stairs, .stairsDown: return "stairs"
         case .curb:         return "arrow.down.right.and.arrow.up.left"
         case .dropOff:      return "arrow.down.to.line"
         case .movingHazard: return "figure.walk.motion"
-        }
-    }
-
-    var spokenWarning: String {
-        switch self {
-        case .obstacle:     return "Obstacle"
-        case .stairs:       return "Stairs ahead"
-        case .stairsDown:   return "Stairs going down"
-        case .curb:         return "Curb"
-        case .dropOff:      return "Drop-off. Stop."
-        case .movingHazard: return "Moving object"
+        case .headLevel:    return "arrow.up.to.line"
         }
     }
 
     var color: Color {
         switch self {
         case .obstacle:     return .orange
-        case .stairs:       return .yellow
-        case .stairsDown:   return .yellow
+        case .stairs, .stairsDown: return .yellow
         case .curb:         return .orange
         case .dropOff:      return .red
         case .movingHazard: return .red
+        case .headLevel:    return .yellow
         }
     }
 }
@@ -199,13 +252,13 @@ enum HazardType: String, Sendable, CaseIterable {
 enum GuidanceMode: String, CaseIterable, Sendable {
     case minimal     = "Minimal"
     case standard    = "Standard"
-    case exploratory = "Exploratory"
+    case exploratory = "Explore"
 
     var description: String {
         switch self {
-        case .minimal:     return "Hazards & path only"
-        case .standard:    return "Hazards & key objects"
-        case .exploratory: return "Full scene description"
+        case .minimal:     return "Hazards and path only"
+        case .standard:    return "Hazards, people, doors, close objects"
+        case .exploratory: return "Everything, including signs and rooms"
         }
     }
 
@@ -217,12 +270,12 @@ enum GuidanceMode: String, CaseIterable, Sendable {
         }
     }
 
-    /// Max announcements per 10-second window
-    var announcementBudget: Int {
+    /// Minimum score a callout needs to be spoken in this mode.
+    var scoreFloor: Float {
         switch self {
-        case .minimal:     return 2
-        case .standard:    return 4
-        case .exploratory: return 8
+        case .minimal:     return 0.75
+        case .standard:    return 0.45
+        case .exploratory: return 0.2
         }
     }
 }
@@ -241,9 +294,9 @@ enum TrackingState: Sendable {
 
     var statusMessage: String {
         switch self {
-        case .normal:             return "Tracking stable"
+        case .normal:              return "Tracking stable"
         case .limited(let reason): return "Limited: \(reason)"
-        case .notAvailable:       return "Tracking unavailable"
+        case .notAvailable:        return "Tracking unavailable"
         }
     }
 
@@ -264,7 +317,7 @@ enum TrackingState: Sendable {
     }
 }
 
-// MARK: - WorldObject (tracked across frames)
+// MARK: - WorldObject (fused, tracked across frames)
 
 struct WorldObject: Identifiable, Sendable {
     let id: UUID
@@ -276,7 +329,7 @@ struct WorldObject: Identifiable, Sendable {
     let hazardType: HazardType?
     let boundingBox: CGRect
     let lastSeen: Date
-    let velocity: SIMD3<Float>?   // meters/sec, nil if stationary
+    let velocity: SIMD3<Float>?
 
     var distanceFeet: Float? {
         guard let m = distanceMeters else { return nil }
@@ -287,13 +340,7 @@ struct WorldObject: Identifiable, Sendable {
         guard let v = velocity else { return false }
         return simd_length(v) > 0.3
     }
-
-    var ageSeconds: TimeInterval {
-        Date().timeIntervalSince(lastSeen)
-    }
 }
-
-// MARK: - WorldObjectCategory
 
 enum WorldObjectCategory: String, Sendable {
     case person  = "Person"
@@ -311,8 +358,8 @@ enum EngineMode: String, Sendable {
 
     var label: String {
         switch self {
-        case .depth:  return "Depth + AI"
-        case .vision: return "AI Vision"
+        case .depth:  return "LiDAR + Vision"
+        case .vision: return "Vision"
         }
     }
 
@@ -324,36 +371,10 @@ enum EngineMode: String, Sendable {
     }
 }
 
-// MARK: - DepthResult
-
-struct DepthResult: Sendable {
-    let nearestCenter: Float
-    let leftMin: Float
-    let centerMin: Float
-    let rightMin: Float
-    let safestDirection: Direction
-    let dropOffDetected: Bool
-
-    /// Normalized proximity 0…1 where 1 = touching, 0 = far away
-    var normalizedProximity: CGFloat {
-        let clamped = max(0.3, min(nearestCenter, 5.0))
-        return CGFloat(1.0 - (clamped - 0.3) / 4.7)
-    }
-
-    static let empty = DepthResult(
-        nearestCenter: .infinity,
-        leftMin: .infinity,
-        centerMin: .infinity,
-        rightMin: .infinity,
-        safestDirection: .center,
-        dropOffDetected: false
-    )
-}
-
-// MARK: - Distance Thresholds
+// MARK: - Distance thresholds
 
 enum DistanceThreshold {
-    static let danger: Float  = 0.8
+    static let danger: Float  = 0.9
     static let warn: Float    = 2.0
     static let safe: Float    = 5.0
 
@@ -363,18 +384,15 @@ enum DistanceThreshold {
         return .safe
     }
 
-    /// Returns a 0…1 value: 1 = at danger threshold, 0 = at safe threshold
     static func normalizedUrgency(for distance: Float) -> CGFloat {
         let clamped = max(danger, min(distance, safe))
         return CGFloat(1.0 - (clamped - danger) / (safe - danger))
     }
 
-    /// Convert meters to feet
     static func feet(from meters: Float) -> Float {
-        return meters * 3.28084
+        meters * 3.28084
     }
 
-    /// Formatted feet string (e.g. "4.2 ft")
     static func feetString(from meters: Float) -> String {
         let ft = feet(from: meters)
         if ft >= 100 { return "—" }

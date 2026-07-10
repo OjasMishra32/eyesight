@@ -86,6 +86,16 @@ final class HapticsManager: ObservableObject {
         case .movingHazard:
             // Rhythmic double-tap
             playMovingHazardPattern()
+
+        case .headLevel:
+            // Two light taps then one strong — "up high" cue
+            Task {
+                fireOnePulse(intensity: 0.35 * intensityMultiplier)
+                try? await Task.sleep(for: .seconds(0.09))
+                fireOnePulse(intensity: 0.35 * intensityMultiplier)
+                try? await Task.sleep(for: .seconds(0.09))
+                fireOnePulse(intensity: 1.0 * intensityMultiplier)
+            }
         }
     }
 

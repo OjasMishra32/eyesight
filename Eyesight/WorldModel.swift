@@ -81,7 +81,7 @@ final class WorldModel: ObservableObject {
         // 1. Convert vision objects to world objects
         var newWorldObjects: [WorldObject] = []
         for obj in visionObjects {
-            let distM: Float? = obj.estimatedFeet.map { $0 / 3.28084 }
+            let distM: Float? = obj.distanceMeters
             let worldCategory = mapCategory(obj.category)
             let hazardType = classifyHazard(label: obj.label, category: worldCategory, distM: distM)
 
