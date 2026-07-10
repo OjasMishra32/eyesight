@@ -400,6 +400,11 @@
 				DEVELOPMENT_TEAM = X452LG6K72;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Eyesight uses your camera to understand your surroundings and guide you safely.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Eyesight uses your location to tell you what street you are on.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Eyesight listens for your voice commands so you can ask about your environment.";
+				INFOPLIST_KEY_NSMotionUsageDescription = "Eyesight counts your steps during navigation.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Eyesight uses on-device speech recognition to understand your questions.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -432,6 +437,11 @@
 				DEVELOPMENT_TEAM = X452LG6K72;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Eyesight uses your camera to understand your surroundings and guide you safely.";
+				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "Eyesight uses your location to tell you what street you are on.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Eyesight listens for your voice commands so you can ask about your environment.";
+				INFOPLIST_KEY_NSMotionUsageDescription = "Eyesight counts your steps during navigation.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "Eyesight uses on-device speech recognition to understand your questions.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
